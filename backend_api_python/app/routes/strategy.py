@@ -176,6 +176,149 @@ def _strategy_hint_to_text(hint_code: str, params: dict | None = None, lang: str
     return f"检测到策略提示：{hint_code}" if is_zh else f"Strategy hint detected: {hint_code}"
 
 
+def _extract_cnstock_symbol(text: str) -> str:
+    raw = str(text or "").upper()
+    patterns = [
+        r'\b(6\d{5}|0\d{5}|3\d{5})\b',
+        r'\b(6\d{5}\.SH|0\d{5}\.SZ|3\d{5}\.SZ)\b',
+        r'\b(SH6\d{5}|SZ0\d{5}|SZ3\d{5})\b',
+    ]
+    for pattern in patterns:
+        m = re.search(pattern, raw)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def _build_a_share_strategy_context(
+    market: str,
+    symbol: str,
+    prompt: str,
+    analysis_result: dict | None,
+    lang: str = "zh-CN",
+) -> str:
+    """Build prompt context so AI strategy generation understands A-share market constraints."""
+    market_norm = DataSourceFactory.normalize_market(market or "")
+    inferred_symbol = symbol or _extract_cnstock_symbol(prompt)
+    if market_norm != "CNStock" and not inferred_symbol:
+        return ""
+
+    try:
+        from app.market_domains.a_share.orchestrator import AShareOrchestrator
+        from app.services.market_data_collector import get_market_data_collector
+
+        orchestrator = AShareOrchestrator()
+        collector = get_market_data_collector()
+        market_context = orchestrator.get_market_context(inferred_symbol) or {}
+        factor_snapshot = collector._build_a_share_factor_snapshot(
+            symbol=inferred_symbol or "",
+            price_data={},
+            indicators={"volume_ratio": (market_context or {}).get("volume_ratio")},
+            fundamental={},
+            market_context=market_context,
+        ) or {}
+    except Exception as e:
+        logger.debug(f"Build A-share strategy context skipped: {e}")
+        market_context = {}
+        factor_snapshot = {}
+
+    if not market_context and not factor_snapshot and market_norm != "CNStock":
+        return ""
+
+    is_zh = _is_zh_lang(lang)
+    board = (market_context or {}).get("board") or (factor_snapshot or {}).get("board") or "Unknown"
+    industry = (market_context or {}).get("industry") or (factor_snapshot or {}).get("industry") or "N/A"
+    is_st = bool((market_context or {}).get("is_st") or (factor_snapshot or {}).get("is_st"))
+    paused = bool((market_context or {}).get("paused") or (factor_snapshot or {}).get("paused"))
+    turnover = (market_context or {}).get("turnover_rate")
+    volume_ratio = (market_context or {}).get("volume_ratio")
+    overall_score = (factor_snapshot or {}).get("overall_score")
+    analysis_result = analysis_result or {}
+    decision = analysis_result.get("decision")
+    confidence = analysis_result.get("confidence")
+    trading_plan = analysis_result.get("trading_plan") or {}
+
+    def _fmt(value, digits=1, suffix=""):
+        try:
+            return f"{float(value):.{digits}f}{suffix}"
+        except Exception:
+            return "N/A"
+
+    if is_zh:
+        parts = [
+            "\n\n=== A股策略上下文 ===",
+            f"标的: {inferred_symbol or symbol or 'N/A'}",
+            f"板块: {board}",
+            f"行业: {industry}",
+            f"ST风险: {'是' if is_st else '否'}",
+            f"停牌状态: {'停牌' if paused else '正常交易'}",
+            f"换手率: {_fmt(turnover, 1, '%') if turnover is not None else 'N/A'}",
+            f"量比: {_fmt(volume_ratio, 2) if volume_ratio is not None else 'N/A'}",
+            f"因子总分: {_fmt(overall_score, 1) if overall_score is not None else 'N/A'}",
+            "制度约束: A股普通股票优先按 long-only 思路生成；注意 T+1、涨跌停、停牌和 ST 风险。",
+        ]
+        if decision:
+            parts.append(f"当前AI分析结论: {decision} / 置信度 {confidence if confidence is not None else 'N/A'}%")
+        if trading_plan:
+            parts.append(
+                "建议交易计划: "
+                f"入场 {trading_plan.get('entry_price')}, 止损 {trading_plan.get('stop_loss')}, 止盈 {trading_plan.get('take_profit')}"
+            )
+        parts.append("请生成更适合 A 股的策略：减少默认做空假设，显式考虑 T+1 与涨跌停导致的信号失效。")
+        return "\n".join(parts)
+
+    parts = [
+        "\n\n=== A-share strategy context ===",
+        f"Symbol: {inferred_symbol or symbol or 'N/A'}",
+        f"Board: {board}",
+        f"Industry: {industry}",
+        f"ST risk: {'yes' if is_st else 'no'}",
+        f"Trading status: {'paused' if paused else 'tradable'}",
+        f"Turnover: {_fmt(turnover, 1, '%') if turnover is not None else 'N/A'}",
+        f"Volume ratio: {_fmt(volume_ratio, 2) if volume_ratio is not None else 'N/A'}",
+        f"Factor score: {_fmt(overall_score, 1) if overall_score is not None else 'N/A'}",
+        "Market constraints: default to long-only cash-equity logic for A-shares; account for T+1, daily price limits, suspension, and ST risk.",
+    ]
+    if decision:
+        parts.append(f"Current AI analysis: {decision} / confidence {confidence if confidence is not None else 'N/A'}%")
+    if trading_plan:
+        parts.append(
+            "Suggested trading plan: "
+            f"entry {trading_plan.get('entry_price')}, stop {trading_plan.get('stop_loss')}, take profit {trading_plan.get('take_profit')}"
+        )
+    parts.append("Generate a strategy adapted to A-share execution constraints and avoid assuming easy short-selling.")
+    return "\n".join(parts)
+
+
+def _postprocess_a_share_strategy_code(code: str, market: str, prompt: str, symbol: str) -> tuple[str, dict]:
+    """Add lightweight A-share guardrails to generated code without changing user logic."""
+    market_norm = DataSourceFactory.normalize_market(market or "")
+    inferred_symbol = symbol or _extract_cnstock_symbol(prompt)
+    if market_norm != "CNStock" and not inferred_symbol:
+        return code, {}
+
+    raw = str(code or "").strip()
+    if not raw:
+        return raw, {}
+
+    guardrail_comment = (
+        "# A-share guardrails: long-only cash-equity assumptions, T+1 sell constraint, "
+        "daily price limits, suspension and ST risk should be respected in execution/backtests.\n"
+    )
+    if raw.startswith("# A-share guardrails:"):
+        comment_applied = False
+    else:
+        raw = guardrail_comment + raw
+        comment_applied = True
+
+    return raw, {
+        "market": "CNStock",
+        "symbol": inferred_symbol or symbol or "",
+        "comment_prepended": comment_applied,
+        "long_only_hint": True,
+    }
+
+
 def _strategy_human_summary(
     initial_validation: dict,
     final_validation: dict,
@@ -1736,6 +1879,13 @@ def ai_generate_strategy():
             template_key = payload.get('template_key') or ''
             current_params = payload.get('params') or {}
             code_snapshot = (payload.get('code') or '')[:8000]
+            a_share_context = _build_a_share_strategy_context(
+                market=str(payload.get('market') or ''),
+                symbol=str(payload.get('symbol') or ''),
+                prompt=prompt,
+                analysis_result=payload.get('analysisResult') if isinstance(payload.get('analysisResult'), dict) else None,
+                lang=lang,
+            )
             system_prompt = """You tune quantitative strategy template parameters from the user's request.
 Return ONLY a single JSON object: keys are parameter names (strings), values are JSON numbers or booleans.
 You may return a partial object (only keys that should change) or a full object.
@@ -1746,6 +1896,7 @@ Do not use markdown fences, do not add explanations before or after the JSON."""
                 f"Current parameters (JSON):\n{json.dumps(current_params, ensure_ascii=False)}\n\n"
                 f"Strategy code excerpt (context):\n{code_snapshot}\n\n"
                 f"User request:\n{prompt.strip()}\n\n"
+                f"{a_share_context}\n\n"
                 "Respond with JSON only."
             )
 
@@ -1806,6 +1957,13 @@ Quality rules:
         template_key = payload.get('template_key')
         params = payload.get('params')
         code_ctx = (payload.get('code') or '').strip()
+        a_share_context = _build_a_share_strategy_context(
+            market=str(payload.get('market') or ''),
+            symbol=str(payload.get('symbol') or ''),
+            prompt=prompt,
+            analysis_result=payload.get('analysisResult') if isinstance(payload.get('analysisResult'), dict) else None,
+            lang=lang,
+        )
         if template_key or params is not None or code_ctx:
             extra_parts = []
             if template_key:
@@ -1814,7 +1972,11 @@ Quality rules:
                 extra_parts.append('Current template parameters (JSON):\n' + json.dumps(params, ensure_ascii=False))
             if code_ctx:
                 extra_parts.append('Current code (may be long):\n' + code_ctx[:12000])
+            if a_share_context:
+                extra_parts.append(a_share_context)
             extra = '\n\n' + '\n\n'.join(extra_parts)
+        elif a_share_context:
+            extra = '\n\n' + a_share_context
 
         user_prompt = prompt.strip() + extra
 
@@ -1897,12 +2059,20 @@ Quality rules:
             return repaired_content.strip() or bad_code
 
         validation = _validate_strategy_code_internal(content)
+        content, a_share_guardrails = _postprocess_a_share_strategy_code(
+            content,
+            market=str(payload.get('market') or ''),
+            prompt=prompt,
+            symbol=str(payload.get('symbol') or ''),
+        )
+        validation = _validate_strategy_code_internal(content)
         debug = {
             'auto_fix_applied': False,
             'auto_fix_succeeded': False,
             'returned_candidate': 'initial',
             'initial_validation': _strategy_debug_summary(validation),
             'final_validation': _strategy_debug_summary(validation),
+            'a_share_guardrails': a_share_guardrails,
         }
         debug['human_summary'] = _strategy_human_summary(validation, validation, False, False, 'initial', lang=lang)
 
@@ -1910,6 +2080,12 @@ Quality rules:
             logger.warning("ai_generate_strategy produced code needing auto-fix: %s", _format_strategy_validation_issues(validation))
             try:
                 repaired = _repair_strategy_code_via_llm(content, validation)
+                repaired, a_share_guardrails = _postprocess_a_share_strategy_code(
+                    repaired,
+                    market=str(payload.get('market') or ''),
+                    prompt=prompt,
+                    symbol=str(payload.get('symbol') or ''),
+                )
                 repaired_validation = _validate_strategy_code_internal(repaired)
                 debug = {
                     'auto_fix_applied': True,
@@ -1917,6 +2093,7 @@ Quality rules:
                     'returned_candidate': 'repaired' if repaired_validation.get('success') else 'initial',
                     'initial_validation': _strategy_debug_summary(validation),
                     'final_validation': _strategy_debug_summary(repaired_validation),
+                    'a_share_guardrails': a_share_guardrails,
                 }
                 debug['human_summary'] = _strategy_human_summary(
                     validation,
@@ -1939,6 +2116,7 @@ Quality rules:
                     'initial_validation': _strategy_debug_summary(validation),
                     'final_validation': _strategy_debug_summary(validation),
                     'auto_fix_error': str(repair_err),
+                    'a_share_guardrails': a_share_guardrails,
                 }
                 debug['human_summary'] = _strategy_human_summary(validation, validation, True, False, 'initial', lang=lang)
                 logger.error("ai_generate_strategy auto-fix failed: %s", repair_err)

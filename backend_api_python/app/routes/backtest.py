@@ -109,6 +109,94 @@ def _normalize_lang(lang: str | None) -> str:
     return l2 if l2 in supported else "zh-CN"
 
 
+def _validate_a_share_backtest_request(market: str, trade_direction: str, leverage: int, lang: str = "zh-CN") -> str:
+    """Keep A-share backtests aligned with ordinary cash-equity assumptions."""
+    if DataSourceFactory.normalize_market(market or "") != "CNStock":
+        return ""
+    is_zh = str(lang or "").lower().startswith("zh")
+    direction = str(trade_direction or "long").strip().lower()
+    if direction in ("short", "both"):
+        return (
+            "A股普通股票回测当前仅支持 long 方向，不支持 short 或 both。"
+            if is_zh else
+            "A-share cash-equity backtests currently support long-only direction; short/both are not allowed."
+        )
+    if int(leverage or 1) > 1:
+        return (
+            "A股普通股票回测当前仅支持 1 倍仓位，请将 leverage 设为 1。"
+            if is_zh else
+            "A-share cash-equity backtests currently support leverage=1 only."
+        )
+    return ""
+
+
+def _build_a_share_backtest_context(symbol: str, lang: str = "zh-CN") -> dict:
+    """Attach compact A-share context to backtest responses and AI run analysis."""
+    try:
+        from app.market_domains.a_share.orchestrator import AShareOrchestrator
+        from app.services.market_data_collector import get_market_data_collector
+
+        orchestrator = AShareOrchestrator()
+        collector = get_market_data_collector()
+        market_context = orchestrator.get_market_context(symbol) or {}
+        factor_snapshot = collector._build_a_share_factor_snapshot(
+            symbol=symbol,
+            price_data={},
+            indicators={"volume_ratio": (market_context or {}).get("volume_ratio")},
+            fundamental={},
+            market_context=market_context,
+        ) or {}
+    except Exception as e:
+        logger.debug(f"Build A-share backtest context skipped: {e}")
+        market_context = {}
+        factor_snapshot = {}
+
+    if not market_context and not factor_snapshot:
+        return {}
+
+    is_zh = str(lang or "").lower().startswith("zh")
+    board = (market_context or {}).get("board") or (factor_snapshot or {}).get("board")
+    industry = (market_context or {}).get("industry") or (factor_snapshot or {}).get("industry")
+    overall_score = (factor_snapshot or {}).get("overall_score")
+    return {
+        "symbol": symbol,
+        "board": board,
+        "industry": industry,
+        "is_st": bool((market_context or {}).get("is_st") or (factor_snapshot or {}).get("is_st")),
+        "paused": bool((market_context or {}).get("paused") or (factor_snapshot or {}).get("paused")),
+        "turnover_rate": (market_context or {}).get("turnover_rate"),
+        "volume_ratio": (market_context or {}).get("volume_ratio"),
+        "overall_factor_score": overall_score,
+        "market_rules": (
+            "A股普通股票: long-only, T+1, 涨跌停与停牌会影响成交"
+            if is_zh else
+            "A-share cash equities: long-only, T+1, price limits and suspensions affect execution"
+        ),
+    }
+
+
+def _build_a_share_backtest_diagnostics(result: dict, lang: str = "zh-CN") -> dict:
+    raw = (result or {}).get("a_share_diagnostics") or {}
+    diag = {
+        "t_plus_one_block_count": int(raw.get("t_plus_one_block_count") or 0),
+        "limit_up_block_count": int(raw.get("limit_up_block_count") or 0),
+        "limit_down_block_count": int(raw.get("limit_down_block_count") or 0),
+        "paused_block_count": int(raw.get("paused_block_count") or 0),
+    }
+    is_zh = str(lang or "").lower().startswith("zh")
+    summary_parts = []
+    if diag["t_plus_one_block_count"] > 0:
+        summary_parts.append(f"T+1 限制 {diag['t_plus_one_block_count']} 次" if is_zh else f"T+1 blocked {diag['t_plus_one_block_count']} exits")
+    if diag["limit_up_block_count"] > 0:
+        summary_parts.append(f"涨停拦截买入 {diag['limit_up_block_count']} 次" if is_zh else f"limit-up blocked {diag['limit_up_block_count']} entries")
+    if diag["limit_down_block_count"] > 0:
+        summary_parts.append(f"跌停拦截卖出 {diag['limit_down_block_count']} 次" if is_zh else f"limit-down blocked {diag['limit_down_block_count']} exits")
+    if diag["paused_block_count"] > 0:
+        summary_parts.append(f"停牌阻断交易 {diag['paused_block_count']} 次" if is_zh else f"suspension blocked {diag['paused_block_count']} trades")
+    diag["summary"] = "；".join(summary_parts) if is_zh else "; ".join(summary_parts)
+    return diag
+
+
 @backtest_bp.route('/backtest/precision-info', methods=['GET'])
 def get_precision_info():
     """
@@ -197,6 +285,7 @@ def run_backtest():
         leverage = int(data.get('leverage', 1))
         trade_direction = data.get('tradeDirection', 'long')  # long, short, both
         strategy_config = data.get('strategyConfig') or {}
+        lang = _normalize_lang(data.get('lang'))
         # 多时间框架回测开关（默认开启，仅加密货币市场有效）
         enable_mtf = data.get('enableMtf', True)
         if isinstance(enable_mtf, str):
@@ -227,6 +316,14 @@ def run_backtest():
             return jsonify({
                 'code': 0,
                 'msg': 'Missing required parameters',
+                'data': None
+            }), 400
+
+        a_share_validation_error = _validate_a_share_backtest_request(market, trade_direction, leverage, lang=lang)
+        if a_share_validation_error:
+            return jsonify({
+                'code': 0,
+                'msg': a_share_validation_error,
                 'data': None
             }), 400
         
@@ -297,6 +394,16 @@ def run_backtest():
                 'precision': 'standard',
                 'message': '使用标准K线回测'
             }
+
+        if market == "CNStock":
+            result['a_share_context'] = _build_a_share_backtest_context(symbol, lang=lang)
+            result['market_constraints'] = {
+                'long_only': True,
+                'max_leverage': 1,
+                't_plus_one': True,
+                'price_limit_guard': True,
+            }
+            result['a_share_diagnostics'] = _build_a_share_backtest_diagnostics(result, lang=lang)
 
         run_id = None
         if persist:
@@ -748,15 +855,28 @@ def ai_analyze_backtest_runs():
         }
         output_lang = output_lang_map.get(lang, "English")
 
-        system_prompt = (
-            "You are an expert quantitative trading researcher specialized in crypto leveraged trading. "
-            "Your job is to analyze backtest configurations and results, then propose actionable parameter tuning suggestions. "
-            f"Output in {output_lang}. Be concise and practical. "
-            "Do NOT change indicator code logic. Focus on strategy_config parameters only: risk (stopLossPct/takeProfitPct/trailing), "
-            "position (entryPct), scale (trendAdd/dcaAdd/trendReduce/adverseReduce), execution assumptions. "
-            "Provide: (1) diagnosis, (2) recommended parameter ranges, (3) suggested A/B test plan (few steps). "
-            "Avoid investment advice language; focus on engineering/experimental recommendations."
-        )
+        contains_a_share = any(str(r.get("market") or "") == "CNStock" for r in runs)
+        if contains_a_share:
+            system_prompt = (
+                "You are an expert quantitative trading researcher analyzing A-share and multi-market backtests. "
+                "Your job is to analyze backtest configurations and results, then propose actionable parameter tuning suggestions. "
+                f"Output in {output_lang}. Be concise and practical. "
+                "Do NOT change indicator code logic. Focus on strategy_config parameters only: risk (stopLossPct/takeProfitPct/trailing), "
+                "position sizing, execution assumptions, and market-specific constraints. "
+                "For CNStock, explicitly consider long-only cash-equity assumptions, T+1, daily price limits, suspension, and ST risk. "
+                "Provide: (1) diagnosis, (2) recommended parameter ranges, (3) suggested A/B test plan (few steps). "
+                "Avoid investment advice language; focus on engineering/experimental recommendations."
+            )
+        else:
+            system_prompt = (
+                "You are an expert quantitative trading researcher specialized in crypto leveraged trading. "
+                "Your job is to analyze backtest configurations and results, then propose actionable parameter tuning suggestions. "
+                f"Output in {output_lang}. Be concise and practical. "
+                "Do NOT change indicator code logic. Focus on strategy_config parameters only: risk (stopLossPct/takeProfitPct/trailing), "
+                "position (entryPct), scale (trendAdd/dcaAdd/trendReduce/adverseReduce), execution assumptions. "
+                "Provide: (1) diagnosis, (2) recommended parameter ranges, (3) suggested A/B test plan (few steps). "
+                "Avoid investment advice language; focus on engineering/experimental recommendations."
+            )
 
         user_payload = {
             "selectedRuns": [
@@ -775,6 +895,8 @@ def ai_analyze_backtest_runs():
                     "strategy_config": r.get("strategy_config") or {},
                     "config_snapshot": r.get("config_snapshot") or {},
                     "result": r.get("result") or {},
+                    "a_share_context": _build_a_share_backtest_context(r.get("symbol") or "", lang=lang)
+                    if str(r.get("market") or "") == "CNStock" else {},
                     "status": r.get("status"),
                 }
                 for r in runs
@@ -825,4 +947,3 @@ def ai_analyze_backtest_runs():
         logger.error(f"ai_analyze_backtest_runs failed: {e}")
         logger.error(traceback.format_exc())
         return jsonify({'code': 0, 'msg': str(e), 'data': None}), 500
-

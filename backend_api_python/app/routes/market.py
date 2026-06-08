@@ -10,6 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from app.services.kline import KlineService
+from app.services.market_data_collector import get_market_data_collector
 from app.utils.logger import get_logger
 from app.utils.cache import CacheManager
 from app.utils.db import get_db_connection
@@ -18,7 +19,8 @@ from app.utils.auth import login_required
 from app.data.market_symbols_seed import (
     get_hot_symbols as seed_get_hot_symbols,
     search_symbols as seed_search_symbols,
-    get_symbol_name as seed_get_symbol_name
+    get_symbol_name as seed_get_symbol_name,
+    get_all_symbols as seed_get_all_symbols,
 )
 from app.services.symbol_name import resolve_symbol_name
 
@@ -45,6 +47,74 @@ def _now_ts() -> int:
 
 def _normalize_symbol(symbol: str) -> str:
     return (symbol or '').strip().upper()
+
+
+def _is_truthy(value: str) -> bool:
+    return str(value or '').strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _a_share_factor_cache_ttl() -> int:
+    try:
+        ttl = int(os.getenv('A_SHARE_FACTOR_CACHE_TTL', '45'))
+        return ttl if ttl > 0 else 45
+    except Exception:
+        return 45
+
+
+def _parse_symbol_list(raw: str, limit: int = 50) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in (raw or '').split(','):
+        symbol = part.strip()
+        if not symbol:
+            continue
+        normalized = _normalize_symbol(symbol)
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        out.append(symbol)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _cn_factor_cache_key(symbol: str) -> str:
+    return f"a_share:factor_payload:{_normalize_symbol(symbol)}"
+
+
+def _build_cn_factor_payload(symbol: str, force_refresh: bool = False) -> dict:
+    cache_key = _cn_factor_cache_key(symbol)
+    if not force_refresh:
+        cached = cache.get(cache_key)
+        if isinstance(cached, dict) and cached:
+            return cached
+
+    collector = get_market_data_collector()
+    price_data = kline_service.get_realtime_price('CNStock', symbol) or {}
+    fundamental = collector._get_fundamental('CNStock', symbol) or {}
+    market_context = collector._get_a_share_market_context(symbol) or {}
+    factor_snapshot = collector._build_a_share_factor_snapshot(
+        symbol=symbol,
+        price_data=price_data,
+        indicators={},
+        fundamental=fundamental,
+        market_context=market_context,
+    ) or {}
+    payload = {
+        'symbol': symbol,
+        'market': 'CNStock',
+        'market_context': market_context,
+        'factor_snapshot': factor_snapshot,
+    }
+    cache.set(cache_key, payload, _a_share_factor_cache_ttl())
+    return payload
+
+
+def _safe_factor_score(payload: dict) -> float:
+    try:
+        return float(((payload or {}).get('factor_snapshot') or {}).get('overall_score') or 0.0)
+    except Exception:
+        return 0.0
 
 def _ensure_watchlist_table():
     # Table is created by db schema init; this is only a sanity hook.
@@ -77,6 +147,9 @@ def get_public_config():
                 'openai/gpt-4o-mini': 'OpenAI: GPT-4o-mini',
                 'openai/gpt-5-mini': 'OpenAI: GPT-5 Mini',
                 'openai/gpt-4.1-mini': 'OpenAI: GPT-4.1 Mini',
+                'qwen/qwen-plus': 'Qwen: Qwen Plus',
+                'qwen/qwen-turbo': 'Qwen: Qwen Turbo',
+                'qwen/qwen-max': 'Qwen: Qwen Max',
                 'deepseek/deepseek-v3.2': 'DeepSeek: DeepSeek V3.2',
                 'minimax/minimax-m2': 'MiniMax: MiniMax M2',
                 'anthropic/claude-sonnet-4': 'Anthropic: Claude Sonnet 4',
@@ -94,9 +167,9 @@ def get_public_config():
 def get_market_types():
     """Return supported market types for the add-watchlist modal."""
     import os
-    # Hide China A-shares in UI by default (frontend source is prebuilt in this repo).
-    # To re-enable: set SHOW_CN_STOCK=true.
-    show_cn_stock = str(os.getenv("SHOW_CN_STOCK", "false")).strip().lower() in ("1", "true", "yes", "on")
+    # Frontend source is not included in this repo, so expose A-shares by default
+    # through the dynamic market-type API. Operators can still disable it via env.
+    show_cn_stock = str(os.getenv("SHOW_CN_STOCK", "true")).strip().lower() in ("1", "true", "yes", "on")
 
     # Keep a stable UX order; CN/HK near US; MOEX last (niche vs crypto/FX/futures).
     desired_order = ['USStock', 'CNStock', 'HKStock', 'Crypto', 'Forex', 'Futures', 'MOEX']
@@ -514,6 +587,131 @@ def get_price():
         return jsonify({
             'code': 0,
             'msg': f'Failed: {str(e)}',
+            'data': None
+        }), 500
+
+
+@market_bp.route('/cn/factors', methods=['GET'])
+def get_cn_factor_snapshot():
+    """
+    Get lightweight A-share factor snapshot for a single symbol.
+
+    Query params:
+        symbol: A-share symbol, e.g. 600519 / 000001 / 600519.SH
+    """
+    try:
+        symbol = (request.args.get('symbol') or '').strip()
+        force_refresh = _is_truthy(request.args.get('force'))
+        if not symbol:
+            return jsonify({
+                'code': 0,
+                'msg': 'Missing symbol parameter',
+                'data': None
+            }), 400
+
+        return jsonify({
+            'code': 1,
+            'msg': 'success',
+            'data': _build_cn_factor_payload(symbol, force_refresh=force_refresh)
+        })
+    except Exception as e:
+        logger.error(f"get_cn_factor_snapshot failed: {str(e)}")
+        logger.error(traceback.format_exc())
+        return jsonify({
+            'code': 0,
+            'msg': str(e),
+            'data': None
+        }), 500
+
+
+@market_bp.route('/cn/factors/batch', methods=['GET'])
+def get_cn_factor_snapshot_batch():
+    """
+    Get lightweight A-share factor snapshots for multiple symbols.
+
+    Query params:
+        symbols: comma-separated A-share symbols, e.g. 600519,000001,300750
+    """
+    try:
+        symbols = _parse_symbol_list(request.args.get('symbols') or '')
+        force_refresh = _is_truthy(request.args.get('force'))
+        if not symbols:
+            return jsonify({
+                'code': 0,
+                'msg': 'Missing symbols parameter',
+                'data': None
+            }), 400
+
+        items = [_build_cn_factor_payload(symbol, force_refresh=force_refresh) for symbol in symbols]
+        return jsonify({
+            'code': 1,
+            'msg': 'success',
+            'data': {
+                'market': 'CNStock',
+                'count': len(items),
+                'items': items,
+            }
+        })
+    except Exception as e:
+        logger.error(f"get_cn_factor_snapshot_batch failed: {str(e)}")
+        logger.error(traceback.format_exc())
+        return jsonify({
+            'code': 0,
+            'msg': str(e),
+            'data': None
+        }), 500
+
+
+@market_bp.route('/cn/universe', methods=['GET'])
+def get_cn_universe():
+    """
+    Get a lightweight A-share cross-sectional universe ranked by factor score.
+
+    Query params:
+        limit: number of ranked items to return
+        source_limit: number of seed symbols to score
+        hot_only: whether to rank hot symbols only (default true)
+        force: bypass factor cache
+    """
+    try:
+        limit = max(1, min(int(request.args.get('limit', 20) or 20), 100))
+        source_limit = max(limit, min(int(request.args.get('source_limit', 40) or 40), 200))
+        hot_only = not str(request.args.get('hot_only', 'true')).strip().lower() in ('0', 'false', 'no', 'off')
+        force_refresh = _is_truthy(request.args.get('force'))
+
+        if hot_only:
+            base_items = seed_get_hot_symbols('CNStock', limit=source_limit) or []
+        else:
+            base_items = seed_get_all_symbols('CNStock')[:source_limit] or []
+
+        items = []
+        for row in base_items:
+            symbol = (row.get('symbol') or '').strip()
+            if not symbol:
+                continue
+            payload = _build_cn_factor_payload(symbol, force_refresh=force_refresh)
+            payload['name'] = row.get('name') or payload.get('name') or ''
+            items.append(payload)
+
+        items.sort(key=_safe_factor_score, reverse=True)
+        items = items[:limit]
+
+        return jsonify({
+            'code': 1,
+            'msg': 'success',
+            'data': {
+                'market': 'CNStock',
+                'count': len(items),
+                'hot_only': hot_only,
+                'items': items,
+            }
+        })
+    except Exception as e:
+        logger.error(f"get_cn_universe failed: {str(e)}")
+        logger.error(traceback.format_exc())
+        return jsonify({
+            'code': 0,
+            'msg': str(e),
             'data': None
         }), 500
 

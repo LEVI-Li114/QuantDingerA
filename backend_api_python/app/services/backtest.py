@@ -230,6 +230,59 @@ class BacktestService:
             equity = 0.0
         return round(-equity, 2)
 
+    @staticmethod
+    def _is_a_share_market(market: Any) -> bool:
+        return str(market or "").strip() == "CNStock"
+
+    @staticmethod
+    def _a_share_row_paused(row: pd.Series) -> bool:
+        try:
+            if bool(row.get("paused")):
+                return True
+        except Exception:
+            pass
+        try:
+            volume = float(row.get("volume") or 0.0)
+            open_ = float(row.get("open") or 0.0)
+            high = float(row.get("high") or 0.0)
+            low = float(row.get("low") or 0.0)
+            close = float(row.get("close") or 0.0)
+            if volume <= 0 and open_ == high == low == close:
+                return True
+        except Exception:
+            return False
+        return False
+
+    @staticmethod
+    def _a_share_buy_blocked(row: pd.Series, exec_price: float) -> bool:
+        if BacktestService._a_share_row_paused(row):
+            return True
+        try:
+            high_limit = row.get("high_limit")
+            if high_limit not in (None, "") and exec_price >= float(high_limit):
+                return True
+        except Exception:
+            pass
+        return False
+
+    @staticmethod
+    def _a_share_sell_blocked(row: pd.Series, exec_price: float, entry_time: Any, current_time: Any) -> bool:
+        if BacktestService._a_share_row_paused(row):
+            return True
+        try:
+            if entry_time is not None and hasattr(entry_time, "date") and hasattr(current_time, "date"):
+                if entry_time.date() == current_time.date():
+                    return True
+        except Exception:
+            pass
+        try:
+            low_limit = row.get("low_limit")
+            if low_limit not in (None, "") and exec_price <= float(low_limit):
+                return True
+        except Exception:
+            pass
+        return False
+
     def persist_run(
         self,
         *,
@@ -1777,6 +1830,7 @@ class BacktestService:
         
         # 5. Format result
         result = self._format_result(metrics, equity_curve, trades)
+        result['a_share_diagnostics'] = dict(getattr(self, '_last_execution_diagnostics', {}) or {})
         result['executionAssumptions'] = self._execution_assumptions(
             strategy_config,
             simulation_mode='standard',
@@ -2512,6 +2566,12 @@ class BacktestService:
         equity_curve = []
         trades = []
         total_commission_paid = 0
+        diagnostics = {
+            "t_plus_one_block_count": 0,
+            "limit_up_block_count": 0,
+            "limit_down_block_count": 0,
+            "paused_block_count": 0,
+        }
         is_liquidated = False
         liquidation_price = 0
         min_capital_to_trade = 1.0  # Below this balance, consider wiped out, no new orders
@@ -2520,6 +2580,7 @@ class BacktestService:
         position = 0  # Positive=long, Negative=short
         entry_price = 0  # Average entry price
         position_type = None  # 'long' or 'short'
+        entry_time = None
         
         # Position management related
         has_position_management = 'add_long' in signals and 'add_short' in signals
@@ -2619,6 +2680,32 @@ class BacktestService:
         last_dca_add_anchor = None
         last_trend_reduce_anchor = None
         last_adverse_reduce_anchor = None
+        is_a_share = bool(
+            self._is_a_share_market((cfg.get("market") if isinstance(cfg, dict) else None) or "") or
+            any(col in df.columns for col in ("high_limit", "low_limit", "paused"))
+        )
+
+        def _mark_sell_block():
+            if self._a_share_row_paused(row):
+                diagnostics["paused_block_count"] += 1
+            try:
+                if entry_time is not None and hasattr(entry_time, "date") and hasattr(timestamp, "date") and entry_time.date() == timestamp.date():
+                    diagnostics["t_plus_one_block_count"] += 1
+                    return
+            except Exception:
+                pass
+            try:
+                low_limit = row.get("low_limit")
+                if low_limit not in (None, ""):
+                    diagnostics["limit_down_block_count"] += 1
+            except Exception:
+                pass
+
+        def _mark_buy_block():
+            if self._a_share_row_paused(row):
+                diagnostics["paused_block_count"] += 1
+                return
+            diagnostics["limit_up_block_count"] += 1
         
         # Convert signals to arrays
         open_long_arr = signals['open_long'].values
@@ -2748,31 +2835,38 @@ class BacktestService:
                         pri = {'close_long_stop': 0, 'close_long_trailing': 1, 'close_long_profit': 2}
                         trade_type, trigger_price = sorted(candidates, key=lambda x: (pri.get(x[0], 99), x[1]))[0]
                         exec_price_close = trigger_price * (1 - slippage)
-                        commission_fee_close = position * exec_price_close * commission
-                        # Entry commission deducted, only deduct exit commission
-                        profit = (exec_price_close - entry_price) * position - commission_fee_close
-                        capital += profit
-                        total_commission_paid += commission_fee_close
+                        if is_a_share and self._a_share_sell_blocked(row, exec_price_close, entry_time, timestamp):
+                            _mark_sell_block()
+                            exec_price_close = None
+                        if exec_price_close is None:
+                            candidates = []
+                        else:
+                            commission_fee_close = position * exec_price_close * commission
+                            # Entry commission deducted, only deduct exit commission
+                            profit = (exec_price_close - entry_price) * position - commission_fee_close
+                            capital += profit
+                            total_commission_paid += commission_fee_close
 
-                        trades.append({
-                            'time': timestamp.strftime('%Y-%m-%d %H:%M'),
-                            'type': trade_type,
-                            'price': round(exec_price_close, 4),
-                            'amount': round(position, 4),
-                            'profit': round(profit, 2),
-                            'balance': round(max(0, capital), 2)
-                        })
+                            trades.append({
+                                'time': timestamp.strftime('%Y-%m-%d %H:%M'),
+                                'type': trade_type,
+                                'price': round(exec_price_close, 4),
+                                'amount': round(position, 4),
+                                'profit': round(profit, 2),
+                                'balance': round(max(0, capital), 2)
+                            })
 
-                        position = 0
-                        position_type = None
-                        liquidation_price = 0
-                        highest_since_entry = None
-                        lowest_since_entry = None
-                        trend_add_times = dca_add_times = trend_reduce_times = adverse_reduce_times = 0
-                        last_trend_add_anchor = last_dca_add_anchor = last_trend_reduce_anchor = last_adverse_reduce_anchor = None
+                            position = 0
+                            position_type = None
+                            entry_time = None
+                            liquidation_price = 0
+                            highest_since_entry = None
+                            lowest_since_entry = None
+                            trend_add_times = dca_add_times = trend_reduce_times = adverse_reduce_times = 0
+                            last_trend_add_anchor = last_dca_add_anchor = last_trend_reduce_anchor = last_adverse_reduce_anchor = None
 
-                        equity_curve.append({'time': timestamp.strftime('%Y-%m-%d %H:%M'), 'value': round(capital, 2)})
-                        continue
+                            equity_curve.append({'time': timestamp.strftime('%Y-%m-%d %H:%M'), 'value': round(capital, 2)})
+                            continue
 
                 if position_type == 'short' and position < 0:
                     shares = abs(position)
@@ -2835,6 +2929,7 @@ class BacktestService:
 
                         position = 0
                         position_type = None
+                        entry_time = None
                         liquidation_price = 0
                         highest_since_entry = None
                         lowest_since_entry = None
@@ -2852,47 +2947,54 @@ class BacktestService:
                 else:
                     target_price = close_long_price_arr[i] if close_long_price_arr[i] > 0 else close
                 exec_price = target_price * (1 - slippage)
-                commission_fee = position * exec_price * commission
-                profit = (exec_price - entry_price) * position - commission_fee
-                capital += profit
-                total_commission_paid += commission_fee
+                if is_a_share and self._a_share_sell_blocked(row, exec_price, entry_time, timestamp):
+                    _mark_sell_block()
+                    exec_price = None
+                if exec_price is None:
+                    pass
+                else:
+                    commission_fee = position * exec_price * commission
+                    profit = (exec_price - entry_price) * position - commission_fee
+                    capital += profit
+                    total_commission_paid += commission_fee
 
-                # NOTE:
-                # This is a "signal close" (not a forced stop-loss/take-profit/trailing exit).
-                # Do NOT label it as *_stop/*_profit based on PnL sign, otherwise it looks like a stop-loss happened
-                # even when risk controls are disabled (stopLossPct/takeProfitPct == 0).
-                trade_type = 'close_long'
+                    # NOTE:
+                    # This is a "signal close" (not a forced stop-loss/take-profit/trailing exit).
+                    # Do NOT label it as *_stop/*_profit based on PnL sign, otherwise it looks like a stop-loss happened
+                    # even when risk controls are disabled (stopLossPct/takeProfitPct == 0).
+                    trade_type = 'close_long'
 
-                trades.append({
-                    'time': timestamp.strftime('%Y-%m-%d %H:%M'),
-                    'type': trade_type,
-                    'price': round(exec_price, 4),
-                    'amount': round(position, 4),
-                    'profit': round(profit, 2),
-                    'balance': round(max(0, capital), 2)
-                })
-                
-                position = 0
-                position_type = None
-                liquidation_price = 0
-                highest_since_entry = None
-                lowest_since_entry = None
-                trend_add_times = dca_add_times = trend_reduce_times = adverse_reduce_times = 0
-                last_trend_add_anchor = last_dca_add_anchor = last_trend_reduce_anchor = last_adverse_reduce_anchor = None
-
-                # Stop if balance too low after exit
-                if capital < min_capital_to_trade:
-                    is_liquidated = True
-                    liquidation_loss = self._liquidation_loss(capital)
-                    capital = 0
                     trades.append({
                         'time': timestamp.strftime('%Y-%m-%d %H:%M'),
-                        'type': 'liquidation',
+                        'type': trade_type,
                         'price': round(exec_price, 4),
-                        'amount': 0,
-                        'profit': liquidation_loss,
-                        'balance': 0
+                        'amount': round(position, 4),
+                        'profit': round(profit, 2),
+                        'balance': round(max(0, capital), 2)
                     })
+                    
+                    position = 0
+                    position_type = None
+                    entry_time = None
+                    liquidation_price = 0
+                    highest_since_entry = None
+                    lowest_since_entry = None
+                    trend_add_times = dca_add_times = trend_reduce_times = adverse_reduce_times = 0
+                    last_trend_add_anchor = last_dca_add_anchor = last_trend_reduce_anchor = last_adverse_reduce_anchor = None
+
+                    # Stop if balance too low after exit
+                    if capital < min_capital_to_trade:
+                        is_liquidated = True
+                        liquidation_loss = self._liquidation_loss(capital)
+                        capital = 0
+                        trades.append({
+                            'time': timestamp.strftime('%Y-%m-%d %H:%M'),
+                            'type': 'liquidation',
+                            'price': round(exec_price, 4),
+                            'amount': 0,
+                            'profit': liquidation_loss,
+                            'balance': 0
+                        })
             
             elif position < 0 and close_short_arr[i]:
                 # Close short: use indicator price or close
@@ -2920,6 +3022,7 @@ class BacktestService:
                     })
                     position = 0
                     position_type = None
+                    entry_time = None
                     equity_curve.append({'time': timestamp.strftime('%Y-%m-%d %H:%M'), 'value': 0})
                     continue
                 
@@ -2940,6 +3043,7 @@ class BacktestService:
                 
                 position = 0
                 position_type = None
+                entry_time = None
                 liquidation_price = 0
                 highest_since_entry = None
                 lowest_since_entry = None
@@ -3358,6 +3462,11 @@ class BacktestService:
                     else:
                         base_price = open_long_price_arr[i] if open_long_price_arr[i] > 0 else close
                     exec_price = base_price * (1 + slippage)
+                    if is_a_share and self._a_share_buy_blocked(row, exec_price):
+                        _mark_buy_block()
+                        exec_price = None
+                    if exec_price is None:
+                        continue
                     
                     # Use specified pct (entryPct > position_size > full)
                     position_pct = None
@@ -3375,6 +3484,7 @@ class BacktestService:
                     
                     position = shares
                     entry_price = exec_price
+                    entry_time = timestamp
                     position_type = 'long'
                     capital -= commission_fee
                     total_commission_paid += commission_fee
@@ -3437,6 +3547,7 @@ class BacktestService:
 
                             position = 0
                             position_type = None
+                            entry_time = None
                             liquidation_price = 0
                             highest_since_entry = None
                             lowest_since_entry = None
@@ -3611,6 +3722,7 @@ class BacktestService:
                     
                     position = 0
                     position_type = None
+                    entry_time = None
                     equity_curve.append({'time': timestamp.strftime('%Y-%m-%d %H:%M'), 'value': capital})
                     continue
                     
@@ -3658,6 +3770,7 @@ class BacktestService:
                     
                     position = 0
                     position_type = None
+                    entry_time = None
                     equity_curve.append({'time': timestamp.strftime('%Y-%m-%d %H:%M'), 'value': capital})
                     continue
             
@@ -3687,19 +3800,31 @@ class BacktestService:
             
             if position > 0:  # Close long
                 exec_price = final_close * (1 - slippage)
-                commission_fee = position * exec_price * commission
-                profit = (exec_price - entry_price) * position - commission_fee
-                capital += profit
-                total_commission_paid += commission_fee
-                
-                trades.append({
-                    'time': timestamp.strftime('%Y-%m-%d %H:%M'),
-                    'type': 'close_long',
-                    'price': round(exec_price, 4),
-                    'amount': round(position, 4),
-                    'profit': round(profit, 2),
-                    'balance': round(max(0, capital), 2)
-                })
+                if is_a_share and self._a_share_sell_blocked(df.iloc[-1], exec_price, entry_time, timestamp):
+                    if self._a_share_row_paused(df.iloc[-1]):
+                        diagnostics["paused_block_count"] += 1
+                    else:
+                        try:
+                            if entry_time is not None and hasattr(entry_time, "date") and hasattr(timestamp, "date") and entry_time.date() == timestamp.date():
+                                diagnostics["t_plus_one_block_count"] += 1
+                            else:
+                                diagnostics["limit_down_block_count"] += 1
+                        except Exception:
+                            diagnostics["limit_down_block_count"] += 1
+                else:
+                    commission_fee = position * exec_price * commission
+                    profit = (exec_price - entry_price) * position - commission_fee
+                    capital += profit
+                    total_commission_paid += commission_fee
+                    
+                    trades.append({
+                        'time': timestamp.strftime('%Y-%m-%d %H:%M'),
+                        'type': 'close_long',
+                        'price': round(exec_price, 4),
+                        'amount': round(position, 4),
+                        'profit': round(profit, 2),
+                        'balance': round(max(0, capital), 2)
+                    })
             else:  # Close short
                 exec_price = final_close * (1 + slippage)
                 shares = abs(position)
@@ -3733,7 +3858,7 @@ class BacktestService:
             
             if equity_curve:
                 equity_curve[-1]['value'] = round(capital, 2)
-        
+        self._last_execution_diagnostics = diagnostics
         return equity_curve, trades, total_commission_paid
     
     def _simulate_trading_old_format(
@@ -5097,4 +5222,3 @@ class BacktestService:
             'equityCurve': cleaned_curve,
             'trades': cleaned_trades
         }
-

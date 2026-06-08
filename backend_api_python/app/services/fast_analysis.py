@@ -480,8 +480,11 @@ class FastAnalysisService:
         indicators = data.get("indicators") or {}
         fundamental = data.get("fundamental") or {}
         company = data.get("company") or {}
+        market_context = data.get("market_context") or {}
+        factor_snapshot = data.get("factor_snapshot") or {}
         crypto_factors = data.get("crypto_factors") or {}
         is_crypto = str(data.get("market") or "").strip().lower() == "crypto"
+        is_a_share = str(data.get("market") or "").strip() == "CNStock"
         news_summary = self._format_news_summary(data.get("news") or [])
         
         # Language instruction - MUST be enforced strictly
@@ -683,6 +686,13 @@ When the score is neutral (-20 to +20), you can use your judgment, but still con
         # Format macro data
         macro = data.get("macro") or {}
         macro_summary = self._format_macro_summary(macro, data.get("market", ""))
+        a_share_prompt_block = ""
+        if is_a_share:
+            a_share_context_block = self._format_a_share_context(market_context, price_data, language)
+            a_share_prompt_block = f"""
+🇨🇳 A-SHARE MARKET STRUCTURE:
+{a_share_context_block}
+"""
         
         user_prompt = f"""Analyze {data['symbol']} in {data['market']} market.
 
@@ -721,11 +731,15 @@ When the score is neutral (-20 to +20), you can use your judgment, but still con
 - Current Ratio: {fundamental.get('current_ratio', 'N/A')}
 - Free Cash Flow: {fundamental.get('free_cash_flow', 'N/A')}
 
+📦 FACTOR SNAPSHOT:
+{self._format_factor_snapshot(factor_snapshot, language)}
+
 📊 FINANCIAL STATEMENTS (Latest Quarter):
 {self._format_financial_statements(fundamental.get('financial_statements', {}))}
 
 📈 EARNINGS DATA:
 {self._format_earnings_data(fundamental.get('earnings', {}))}
+{a_share_prompt_block}
 
 📚 HISTORICAL PATTERNS (similar conditions in the past):
 {self._get_memory_context(data.get('market', ''), data.get('symbol', ''), indicators)}
@@ -734,7 +748,7 @@ IMPORTANT:
 1. **CRITICAL**: Check for GEOPOLITICAL EVENTS (wars, conflicts, military actions) in the news section. These events have HIGHEST PRIORITY and can override all technical indicators.
 2. Consider the macro environment (especially DXY, VIX, rates, geopolitical events) when making your recommendation.
 3. Pay attention to BREAKING NEWS and international events that could cause sudden market moves. Geopolitical tensions (e.g., US-Iran conflict) can cause severe market volatility.
-4. For Crypto, explicitly explain whether derivatives + capital flow data confirm or contradict price action. For US stocks, analyze financial statements and earnings trends to assess company health.
+4. For Crypto, explicitly explain whether derivatives + capital flow data confirm or contradict price action. For US stocks, analyze financial statements and earnings trends to assess company health. For China A-shares, explicitly account for T+1,涨跌停、ST/板块属性、换手与成交额结构.
 5. If you see news about wars, conflicts, or major geopolitical events, you MUST mention them in your analysis and adjust your recommendation accordingly.
 6. Provide your analysis now. Remember: all prices must be within 10% of ${current_price}."""
 
@@ -1302,14 +1316,14 @@ IMPORTANT:
                     level = "强烈" if consensus_abs >= 70 else "明显" if consensus_abs >= 40 else "轻微"
                     bias = "利多" if consensus_score > 0 else "利空"
                     consensus_note = (
-                        f"[多周期客观共识：综合评分{consensus_score:.1f}分（{level}{bias}），建议{final_decision}]"
+                        f"[多周期客观共识：综合评分{consensus_score:.1f}分（{level}{bias}），共识方向{final_decision}]"
                     )
                 else:
                     level = "strong" if consensus_abs >= 70 else "moderate" if consensus_abs >= 40 else "mild"
                     bias = "bullish" if consensus_score > 0 else "bearish"
                     consensus_note = (
                         f"[Multi-timeframe objective consensus: score {consensus_score:.1f} "
-                        f"({level} {bias}), suggested decision {final_decision}]"
+                        f"({level} {bias}), consensus direction {final_decision}]"
                     )
                 analysis["summary"] = f"{original_summary} {consensus_note}".strip()
             else:
@@ -1319,6 +1333,12 @@ IMPORTANT:
                 if quality_multiplier < quality_hold_thr:
                     analysis["decision"] = "HOLD"
                     analysis["confidence"] = min(int(analysis.get("confidence", 50) or 50), 55)
+
+            analysis["_llm_decision_raw"] = llm_decision
+            analysis["_consensus_decision"] = consensus_decision
+            analysis["_consensus_score"] = round(consensus_score, 2)
+            analysis["_consensus_overrode_llm"] = bool(consensus_abs >= min_abs_override and llm_decision != consensus_decision)
+            analysis["_decision_before_validation"] = str(analysis.get("decision", llm_decision) or llm_decision).upper()
 
             # Add objective scores and consensus to analysis
             analysis["objective_score"] = objective_score
@@ -1354,6 +1374,18 @@ IMPORTANT:
                 has_major_news=has_major_news,
                 has_macro_event=has_macro_event
             )
+            analysis["summary"] = self._align_summary_with_final_decision(
+                analysis=analysis,
+                language=language,
+            )
+            if market == "CNStock":
+                analysis["summary"] = self._append_a_share_summary_highlight(
+                    summary=analysis.get("summary", ""),
+                    market_context=data.get("market_context") or {},
+                    factor_snapshot=data.get("factor_snapshot") or {},
+                    price_data=data.get("price") or {},
+                    language=language,
+                )
 
             # Post-validate: adjust position sizing based on quality + agreement
             try:
@@ -1391,6 +1423,22 @@ IMPORTANT:
                 detailed_analysis = {"technical": detailed_analysis, "fundamental": "", "sentiment": ""}
             if market == "Crypto" and not detailed_analysis.get("fundamental"):
                 detailed_analysis["fundamental"] = crypto_factor_summary or (data.get("crypto_factors") or {}).get("summary", "")
+
+            a_share_highlight = ""
+            a_share_badges = []
+            if market == "CNStock":
+                a_share_highlight = self._build_a_share_summary_highlight(
+                    market_context=data.get("market_context") or {},
+                    factor_snapshot=data.get("factor_snapshot") or {},
+                    price_data=data.get("price") or {},
+                    language=language,
+                )
+                a_share_badges = self._build_a_share_badges(
+                    market_context=data.get("market_context") or {},
+                    factor_snapshot=data.get("factor_snapshot") or {},
+                    price_data=data.get("price") or {},
+                    language=language,
+                )
             
             result.update({
                 "decision": analysis.get("decision", "HOLD"),
@@ -1428,6 +1476,11 @@ IMPORTANT:
                     "overall": self._calculate_overall_score(analysis),
                 },
                 "objective_score": analysis.get("objective_score", {}),
+                "a_share_context_score": analysis.get("objective_score", {}).get("a_share_context_score", 0.0),
+                "a_share_context_breakdown": analysis.get("objective_score", {}).get("a_share_context_breakdown", []),
+                "a_share_highlight": a_share_highlight,
+                "a_share_badges": a_share_badges,
+                "factor_snapshot": data.get("factor_snapshot", {}),
                 "crypto_factors": data.get("crypto_factors", {}),
                 "crypto_factor_score": crypto_factor_score,
                 "crypto_factor_breakdown": objective_score.get("crypto_factor_breakdown", []),
@@ -1440,6 +1493,7 @@ IMPORTANT:
                     "resistance": data["indicators"].get("levels", {}).get("resistance"),
                 },
                 "indicators": data.get("indicators", {}),
+                "market_context": data.get("market_context", {}),
                 "consensus": analysis.get("consensus", {}),
                 "trend_outlook": trend_outlook,
                 "trend_outlook_summary": trend_outlook_summary,
@@ -1795,6 +1849,8 @@ IMPORTANT:
                 logger.warning(f"Decision {decision} with low confidence {confidence}, forcing to HOLD")
                 analysis["decision"] = "HOLD"
                 analysis["confidence"] = max(confidence, 45)  # 降低置信度
+                analysis["_decision_adjustment_reason"] = "low_confidence"
+                analysis["_decision_adjustment_details"] = f"confidence={confidence}"
             return analysis
         
         # 如果有重大新闻或宏观事件，允许覆盖技术指标（但记录警告）
@@ -1829,6 +1885,8 @@ IMPORTANT:
                     logger.warning(f"BUY decision conflicts with indicators and no major event: {', '.join(conflicts)}. Forcing to HOLD")
                     analysis["decision"] = "HOLD"
                     analysis["confidence"] = max(confidence - 20, 40)
+                    analysis["_decision_adjustment_reason"] = "indicator_conflict"
+                    analysis["_decision_adjustment_details"] = ", ".join(conflicts)
                     original_summary = analysis.get("summary", "")
                     analysis["summary"] = f"{original_summary} [注意：技术指标显示{', '.join(conflicts)}，建议观望]"
         
@@ -1856,10 +1914,237 @@ IMPORTANT:
                     logger.warning(f"SELL decision conflicts with very strong bullish indicators: {', '.join(conflicts)}. Forcing to HOLD")
                     analysis["decision"] = "HOLD"
                     analysis["confidence"] = max(confidence - 20, 40)
+                    analysis["_decision_adjustment_reason"] = "indicator_conflict"
+                    analysis["_decision_adjustment_details"] = ", ".join(conflicts)
                     original_summary = analysis.get("summary", "")
                     analysis["summary"] = f"{original_summary} [注意：技术指标显示{', '.join(conflicts)}，建议观望]"
         
         return analysis
+
+    def _align_summary_with_final_decision(self, analysis: Dict, language: str = "en-US") -> str:
+        """Add a short final-decision note so summary and decision card stay aligned."""
+        summary = str(analysis.get("summary") or "").strip()
+        final_decision = str(analysis.get("decision") or "HOLD").upper()
+        pre_validation_decision = str(analysis.get("_decision_before_validation") or final_decision).upper()
+        raw_llm_decision = str(analysis.get("_llm_decision_raw") or pre_validation_decision).upper()
+        consensus_decision = str(analysis.get("_consensus_decision") or pre_validation_decision).upper()
+        consensus_score = analysis.get("_consensus_score")
+        adjustment_reason = str(analysis.get("_decision_adjustment_reason") or "").strip()
+        adjustment_details = str(analysis.get("_decision_adjustment_details") or "").strip()
+        confidence = int(analysis.get("confidence", 50) or 50)
+        is_zh = str(language or "").lower().startswith("zh")
+
+        if final_decision == pre_validation_decision and not adjustment_reason:
+            return summary
+
+        if is_zh:
+            if adjustment_reason == "low_confidence":
+                note = (
+                    f"最终风控结论：模型原始倾向{raw_llm_decision}，多周期共识偏{consensus_decision}"
+                    f"（{float(consensus_score or 0.0):.1f}分），但当前置信度仅{confidence}% ，因此最终下调为{final_decision}。"
+                )
+            elif adjustment_reason == "indicator_conflict":
+                details = f"技术冲突：{adjustment_details}。" if adjustment_details else "技术指标与方向冲突。"
+                note = (
+                    f"最终风控结论：{details} 模型原始倾向{raw_llm_decision}，"
+                    f"多周期共识偏{consensus_decision}，因此最终维持{final_decision}。"
+                )
+            else:
+                note = (
+                    f"最终风控结论：模型原始倾向{raw_llm_decision}，多周期共识偏{consensus_decision}，"
+                    f"最终执行结论为{final_decision}。"
+                )
+        else:
+            if adjustment_reason == "low_confidence":
+                note = (
+                    f"Final risk-control decision: the model originally leaned {raw_llm_decision}, "
+                    f"while multi-timeframe consensus leaned {consensus_decision} "
+                    f"(score {float(consensus_score or 0.0):.1f}), but confidence was only {confidence}%, "
+                    f"so the final decision was downgraded to {final_decision}."
+                )
+            elif adjustment_reason == "indicator_conflict":
+                details = f"Technical conflict: {adjustment_details}. " if adjustment_details else "Technical indicators conflicted with the direction. "
+                note = (
+                    f"Final risk-control decision: {details}The model originally leaned {raw_llm_decision}, "
+                    f"multi-timeframe consensus leaned {consensus_decision}, so the final decision stayed {final_decision}."
+                )
+            else:
+                note = (
+                    f"Final risk-control decision: the model originally leaned {raw_llm_decision}, "
+                    f"multi-timeframe consensus leaned {consensus_decision}, and the executed decision is {final_decision}."
+                )
+
+        if summary.startswith(note):
+            return summary
+        return f"{note} {summary}".strip()
+
+    def _append_a_share_summary_highlight(
+        self,
+        summary: str,
+        market_context: Dict[str, Any],
+        factor_snapshot: Dict[str, Any],
+        price_data: Dict[str, Any],
+        language: str = "en-US",
+    ) -> str:
+        """Append a concise A-share specific highlight so the current UI shows richer market context."""
+        highlight = self._build_a_share_summary_highlight(
+            market_context=market_context,
+            factor_snapshot=factor_snapshot,
+            price_data=price_data,
+            language=language,
+        )
+        if not highlight:
+            return str(summary or "").strip()
+
+        base = str(summary or "").strip()
+        if highlight in base:
+            return base
+        if not base:
+            return highlight
+        return f"{base}\n{highlight}".strip()
+
+    def _build_a_share_summary_highlight(
+        self,
+        market_context: Dict[str, Any],
+        factor_snapshot: Dict[str, Any],
+        price_data: Dict[str, Any],
+        language: str = "en-US",
+    ) -> str:
+        """Build a compact A-share summary line with the most useful market-specific facts."""
+        if not market_context and not factor_snapshot:
+            return ""
+
+        is_zh = str(language or "").lower().startswith("zh")
+
+        def _fmt_num(value: Any, digits: int = 1, suffix: str = "") -> str:
+            try:
+                return f"{float(value):.{digits}f}{suffix}"
+            except Exception:
+                return ""
+
+        board = str((market_context or {}).get("board") or (factor_snapshot or {}).get("board") or "").strip()
+        industry = str((market_context or {}).get("industry") or (factor_snapshot or {}).get("industry") or "").strip()
+        is_st = bool((market_context or {}).get("is_st") or (factor_snapshot or {}).get("is_st"))
+        paused = bool((market_context or {}).get("paused") or (factor_snapshot or {}).get("paused"))
+        turnover = (market_context or {}).get("turnover_rate")
+        volume_ratio = (market_context or {}).get("volume_ratio")
+        overall_score = (factor_snapshot or {}).get("overall_score")
+        limit_structure = (factor_snapshot or {}).get("limit_structure") or {}
+        high_limit = (market_context or {}).get("high_limit")
+        low_limit = (market_context or {}).get("low_limit")
+        current_price = _safe_float_price((price_data or {}).get("price"), 0.0) or 0.0
+
+        distance_up = limit_structure.get("distance_to_high_limit_pct")
+        distance_down = limit_structure.get("distance_to_low_limit_pct")
+        try:
+            if distance_up in (None, "") and current_price > 0 and high_limit is not None:
+                distance_up = (float(high_limit) - current_price) / current_price * 100
+        except Exception:
+            distance_up = None
+        try:
+            if distance_down in (None, "") and current_price > 0 and low_limit is not None:
+                distance_down = (current_price - float(low_limit)) / current_price * 100
+        except Exception:
+            distance_down = None
+
+        if is_zh:
+            parts = ["A股要点:"]
+            if board:
+                parts.append(board)
+            if industry:
+                parts.append(industry)
+            if turnover not in (None, ""):
+                parts.append(f"换手{_fmt_num(turnover, 1, '%')}")
+            if volume_ratio not in (None, ""):
+                parts.append(f"量比{_fmt_num(volume_ratio, 2)}")
+            if overall_score not in (None, ""):
+                parts.append(f"因子总分{_fmt_num(overall_score, 1)}")
+            if distance_up not in (None, ""):
+                parts.append(f"距涨停{_fmt_num(distance_up, 2, '%')}")
+            if distance_down not in (None, ""):
+                parts.append(f"距跌停{_fmt_num(distance_down, 2, '%')}")
+            parts.append("ST风险" if is_st else "非ST")
+            parts.append("停牌" if paused else "正常交易")
+            return " | ".join(parts)
+
+        parts = ["A-share highlights:"]
+        if board:
+            parts.append(board)
+        if industry:
+            parts.append(industry)
+        if turnover not in (None, ""):
+            parts.append(f"turnover {_fmt_num(turnover, 1, '%')}")
+        if volume_ratio not in (None, ""):
+            parts.append(f"volume ratio {_fmt_num(volume_ratio, 2)}")
+        if overall_score not in (None, ""):
+            parts.append(f"factor score {_fmt_num(overall_score, 1)}")
+        if distance_up not in (None, ""):
+            parts.append(f"to upper limit {_fmt_num(distance_up, 2, '%')}")
+        if distance_down not in (None, ""):
+            parts.append(f"to lower limit {_fmt_num(distance_down, 2, '%')}")
+        parts.append("ST risk" if is_st else "non-ST")
+        parts.append("paused" if paused else "tradable")
+        return " | ".join(parts)
+
+    def _build_a_share_badges(
+        self,
+        market_context: Dict[str, Any],
+        factor_snapshot: Dict[str, Any],
+        price_data: Dict[str, Any],
+        language: str = "en-US",
+    ) -> List[Dict[str, Any]]:
+        """Return front-end friendly A-share tags/cards metadata."""
+        if not market_context and not factor_snapshot:
+            return []
+
+        is_zh = str(language or "").lower().startswith("zh")
+
+        def _safe_float(value: Any) -> Optional[float]:
+            try:
+                return float(value)
+            except Exception:
+                return None
+
+        badges: List[Dict[str, Any]] = []
+
+        def add_badge(key: str, label_zh: str, label_en: str, value: Any, digits: int = 1, unit: str = ""):
+            if value in (None, ""):
+                return
+            num = _safe_float(value)
+            if num is not None:
+                display = f"{num:.{digits}f}{unit}"
+            else:
+                display = str(value)
+            badges.append({
+                "key": key,
+                "label": label_zh if is_zh else label_en,
+                "value": display,
+            })
+
+        board = (market_context or {}).get("board") or (factor_snapshot or {}).get("board")
+        industry = (market_context or {}).get("industry") or (factor_snapshot or {}).get("industry")
+        add_badge("board", "板块", "Board", board, digits=0)
+        add_badge("industry", "行业", "Industry", industry, digits=0)
+        add_badge("turnover_rate", "换手率", "Turnover", (market_context or {}).get("turnover_rate"), digits=1, unit="%")
+        add_badge("volume_ratio", "量比", "Volume Ratio", (market_context or {}).get("volume_ratio"), digits=2)
+        add_badge("overall_factor_score", "因子总分", "Factor Score", (factor_snapshot or {}).get("overall_score"), digits=1)
+
+        limit_structure = (factor_snapshot or {}).get("limit_structure") or {}
+        add_badge("distance_to_high_limit_pct", "距涨停", "To Upper Limit", limit_structure.get("distance_to_high_limit_pct"), digits=2, unit="%")
+        add_badge("distance_to_low_limit_pct", "距跌停", "To Lower Limit", limit_structure.get("distance_to_low_limit_pct"), digits=2, unit="%")
+
+        badges.append({
+            "key": "st_risk",
+            "label": "ST风险" if is_zh else "ST Risk",
+            "value": "是" if (market_context or {}).get("is_st") else ("No" if not is_zh else "否"),
+        })
+        badges.append({
+            "key": "trading_status",
+            "label": "交易状态" if is_zh else "Trading",
+            "value": "停牌" if (market_context or {}).get("paused") else ("正常" if is_zh else "Tradable"),
+        })
+
+        return badges
     
     def _calculate_objective_score(self, data: Dict[str, Any], current_price: float) -> Dict[str, float]:
         """
@@ -1879,6 +2164,7 @@ IMPORTANT:
         news = data.get("news") or []
         macro = data.get("macro") or {}
         price_data = data.get("price") or {}
+        market_context = data.get("market_context") or {}
         crypto_factors = data.get("crypto_factors") or {}
         
         # 1. 技术指标评分 (-100 to +100)
@@ -1886,6 +2172,20 @@ IMPORTANT:
         
         # 2. 基本面评分 (-100 to +100)
         fundamental_score = self._calculate_fundamental_score(fundamental, data.get("market", ""))
+        a_share_context_score = 0.0
+        a_share_context_detail = {}
+        if str(data.get("market") or "").strip() == "CNStock":
+            a_share_context_detail = self._calculate_a_share_context_score_detail(
+                market_context=market_context,
+                price_data=price_data,
+                indicators=indicators,
+                fundamental=fundamental,
+            )
+            a_share_context_score = float(a_share_context_detail.get("score", 0.0) or 0.0)
+            if fundamental:
+                fundamental_score = (fundamental_score * 0.65) + (a_share_context_score * 0.35)
+            else:
+                fundamental_score = a_share_context_score
         crypto_factor_objective = self._calculate_crypto_factor_score(crypto_factors, price_data)
         crypto_factor_score = float(crypto_factor_objective.get("score", 0.0) or 0.0)
         if str(data.get("market") or "").strip() == "Crypto" and crypto_factors:
@@ -1969,9 +2269,106 @@ IMPORTANT:
             "macro_score": macro_score,
             "overall_score": overall_score,
             "crypto_factor_score": crypto_factor_score,
+            "a_share_context_score": a_share_context_score,
+            "a_share_context_breakdown": a_share_context_detail.get("breakdown", []),
             "crypto_factor_breakdown": crypto_factor_objective.get("breakdown", []),
             "crypto_factor_summary": crypto_factor_objective.get("summary") or (crypto_factors.get("summary") if crypto_factors else ""),
         }
+
+    def _format_a_share_context(self, market_context: Dict[str, Any], price_data: Dict[str, Any], language: str) -> str:
+        """Format structured A-share trading context for the prompt."""
+        if not market_context:
+            return "A-share specific context unavailable."
+        is_zh = str(language or "").lower().startswith("zh")
+        board = market_context.get("board") or "Unknown"
+        exchange = market_context.get("exchange") or "N/A"
+        industry = market_context.get("industry") or "N/A"
+        turnover = market_context.get("turnover_rate")
+        turnover_f = market_context.get("turnover_rate_f")
+        volume_ratio = market_context.get("volume_ratio")
+        amount = market_context.get("amount")
+        circ_mv = market_context.get("circ_mv")
+        market_cap = market_context.get("market_cap")
+        pe_ratio = market_context.get("pe_ratio")
+        pb_ratio = market_context.get("pb_ratio")
+        high_limit = market_context.get("high_limit")
+        low_limit = market_context.get("low_limit")
+        paused = market_context.get("paused")
+        is_st = market_context.get("is_st")
+        current_price = _safe_float_price((price_data or {}).get("price"), 0.0) or 0.0
+
+        near_up = ""
+        near_down = ""
+        try:
+            if current_price > 0 and high_limit:
+                pct = (float(high_limit) - current_price) / current_price * 100
+                near_up = f"{pct:.2f}%"
+            if current_price > 0 and low_limit:
+                pct = (current_price - float(low_limit)) / current_price * 100
+                near_down = f"{pct:.2f}%"
+        except Exception:
+            pass
+
+        if is_zh:
+            parts = [
+                f"交易所: {exchange}",
+                f"板块: {board}",
+                f"行业: {industry}",
+                f"ST 风险: {'是' if is_st else '否'}",
+                f"停牌状态: {'停牌/不可交易' if paused else '正常'}",
+                f"T+1: 是，A股当日买入通常不可当日卖出",
+            ]
+            if turnover is not None:
+                parts.append(f"换手率: {turnover}")
+            if turnover_f is not None:
+                parts.append(f"自由流通换手率: {turnover_f}")
+            if volume_ratio is not None:
+                parts.append(f"量比: {volume_ratio}")
+            if amount is not None:
+                parts.append(f"成交额: {amount}")
+            if circ_mv is not None:
+                parts.append(f"流通市值: {circ_mv}")
+            if market_cap is not None:
+                parts.append(f"总市值: {market_cap}")
+            if pe_ratio is not None:
+                parts.append(f"PE: {pe_ratio}")
+            if pb_ratio is not None:
+                parts.append(f"PB: {pb_ratio}")
+            if high_limit is not None:
+                parts.append(f"涨停价: {high_limit}，距当前约 {near_up or 'N/A'}")
+            if low_limit is not None:
+                parts.append(f"跌停价: {low_limit}，距当前约 {near_down or 'N/A'}")
+            return "\n".join(f"- {p}" for p in parts)
+
+        parts = [
+            f"Exchange: {exchange}",
+            f"Board: {board}",
+            f"Industry: {industry}",
+            f"ST risk: {'yes' if is_st else 'no'}",
+            f"Paused: {'yes' if paused else 'no'}",
+            "T+1: yes, same-day sell after buy is usually not allowed",
+        ]
+        if turnover is not None:
+            parts.append(f"Turnover rate: {turnover}")
+        if turnover_f is not None:
+            parts.append(f"Free-float turnover: {turnover_f}")
+        if volume_ratio is not None:
+            parts.append(f"Volume ratio: {volume_ratio}")
+        if amount is not None:
+            parts.append(f"Amount: {amount}")
+        if circ_mv is not None:
+            parts.append(f"Float market cap: {circ_mv}")
+        if market_cap is not None:
+            parts.append(f"Market cap: {market_cap}")
+        if pe_ratio is not None:
+            parts.append(f"PE: {pe_ratio}")
+        if pb_ratio is not None:
+            parts.append(f"PB: {pb_ratio}")
+        if high_limit is not None:
+            parts.append(f"Upper limit: {high_limit}, distance ~ {near_up or 'N/A'}")
+        if low_limit is not None:
+            parts.append(f"Lower limit: {low_limit}, distance ~ {near_down or 'N/A'}")
+        return "\n".join(f"- {p}" for p in parts)
 
     def _get_ai_calibration(self, market: str = "Crypto") -> Dict[str, Any]:
         """
@@ -2251,6 +2648,164 @@ IMPORTANT:
             return 50.0
 
         return max(-100, min(100, score))
+
+    def _calculate_a_share_context_score_detail(
+        self,
+        market_context: Dict[str, Any],
+        price_data: Dict[str, Any],
+        indicators: Dict[str, Any],
+        fundamental: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Score A-share-specific trading structure and board context."""
+        if not market_context:
+            return {"score": 0.0, "breakdown": []}
+
+        score = 0.0
+        factors = 0
+        breakdown = []
+
+        def add(group: str, value: float, reason: str):
+            nonlocal score, factors
+            score += float(value)
+            factors += 1
+            breakdown.append({"group": group, "score": round(float(value), 2), "reason": reason})
+
+        if market_context.get("paused") is True:
+            add("risk_guard", -60, "停牌状态下流动性不可用，交易约束极强")
+
+        if market_context.get("is_st") is True:
+            add("risk_guard", -35, "ST 风险较高，波动与制度约束更强")
+
+        board = str(market_context.get("board") or "")
+        if board == "STAR":
+            add("board_profile", -8, "科创板波动更高，估值扰动更大")
+        elif board == "ChiNext":
+            add("board_profile", -5, "创业板波动偏高，短线风险略升")
+        elif board == "MainBoard":
+            add("board_profile", 3, "主板交易结构相对更稳定")
+
+        try:
+            turnover = float(market_context.get("turnover_rate"))
+            if turnover >= 12:
+                add("liquidity", 12, "高换手显示资金参与度较强")
+            elif turnover >= 5:
+                add("liquidity", 6, "换手处于活跃区间")
+            elif turnover < 1:
+                add("liquidity", -8, "换手偏低，资金参与度不足")
+        except Exception:
+            pass
+
+        try:
+            turnover_f = float(market_context.get("turnover_rate_f"))
+            if turnover_f >= 15:
+                add("liquidity", 6, "自由流通换手高，博弈活跃")
+            elif turnover_f < 1:
+                add("liquidity", -4, "自由流通换手偏低，弹性不足")
+        except Exception:
+            pass
+
+        try:
+            vr_ctx = float(market_context.get("volume_ratio"))
+            if vr_ctx >= 1.8:
+                add("liquidity", 5, "量比明显放大，趋势确认度提升")
+            elif vr_ctx <= 0.6:
+                add("liquidity", -3, "量比偏低，趋势延续性一般")
+        except Exception:
+            pass
+
+        current_price = _safe_float_price((price_data or {}).get("price"), 0.0) or 0.0
+        try:
+            high_limit = float(market_context.get("high_limit"))
+            if current_price > 0:
+                dist_up = (high_limit - current_price) / current_price * 100
+                if dist_up <= 0.6:
+                    add("limit_structure", -14, "价格接近涨停位，追涨回撤风险上升")
+                elif dist_up <= 1.5:
+                    add("limit_structure", -6, "价格逼近涨停位，空间受限")
+                elif dist_up <= 2.0:
+                    add("limit_structure", -2, "价格靠近涨停区间，短线向上空间开始受限")
+        except Exception:
+            pass
+        try:
+            low_limit = float(market_context.get("low_limit"))
+            if current_price > 0:
+                dist_down = (current_price - low_limit) / current_price * 100
+                if dist_down <= 0.6:
+                    add("limit_structure", 10, "价格接近跌停位，存在情绪性超跌反抽可能")
+                elif dist_down <= 1.5:
+                    add("limit_structure", 4, "价格靠近跌停位，短线博弈价值略升")
+        except Exception:
+            pass
+
+        industry = str(market_context.get("industry") or "").strip()
+        if industry:
+            if any(k in industry for k in ("银行", "公用事业", "电力", "高速")):
+                add("industry_growth", 4, "偏防御行业，波动相对可控")
+            elif any(k in industry for k in ("半导体", "芯片", "创新药", "机器人", "AI")):
+                add("industry_growth", 2, "成长/主题行业弹性更强，但波动更高")
+
+        try:
+            revenue_growth = float(fundamental.get("revenue_growth"))
+            if revenue_growth > 15:
+                add("industry_growth", 10, "营收增速较强，基本面扩张支持估值")
+        except Exception:
+            pass
+
+        try:
+            volume_ratio = float(indicators.get("volume_ratio") or 1.0)
+            if volume_ratio >= 1.8:
+                add("liquidity", 8, "技术面量能放大，趋势确认度提升")
+            elif volume_ratio <= 0.6:
+                add("liquidity", -5, "技术面量能偏弱，趋势可信度下降")
+        except Exception:
+            pass
+
+        try:
+            circ_mv = float(market_context.get("circ_mv"))
+            if circ_mv < 3_000_000:
+                add("board_profile", 3, "流通市值较小，短线弹性更高")
+            elif circ_mv > 30_000_000:
+                add("board_profile", -2, "流通盘偏大，短线弹性相对有限")
+        except Exception:
+            pass
+
+        if factors <= 0:
+            return {"score": 0.0, "breakdown": []}
+        normalized = score / max(1, factors) * 4.5
+        return {
+            "score": max(-100.0, min(100.0, normalized)),
+            "breakdown": breakdown,
+        }
+
+    def _format_factor_snapshot(self, factor_snapshot: Dict[str, Any], language: str) -> str:
+        """Format factor snapshot for prompts/results."""
+        if not factor_snapshot:
+            return "Factor snapshot unavailable."
+        is_zh = str(language or "").lower().startswith("zh")
+        liquidity = factor_snapshot.get("liquidity") or {}
+        limit_structure = factor_snapshot.get("limit_structure") or {}
+        quality = factor_snapshot.get("quality") or {}
+        board_profile = factor_snapshot.get("board_profile") or {}
+        overall = factor_snapshot.get("overall_score")
+
+        if is_zh:
+            lines = [
+                f"- 总体因子分: {overall}",
+                f"- 流动性分: {liquidity.get('score')} | 换手率: {liquidity.get('turnover_rate')} | 量比: {liquidity.get('volume_ratio')}",
+                f"- 涨跌停结构分: {limit_structure.get('score')} | 距涨停: {limit_structure.get('distance_to_high_limit_pct')}% | 距跌停: {limit_structure.get('distance_to_low_limit_pct')}%",
+                f"- 质量分: {quality.get('score')} | 营收增速: {quality.get('revenue_growth')} | 利润率: {quality.get('profit_margin')}",
+                f"- 板块画像分: {board_profile.get('score')} | 板块: {board_profile.get('board')}",
+            ]
+            return "\n".join(lines)
+
+        lines = [
+            f"- Overall factor score: {overall}",
+            f"- Liquidity score: {liquidity.get('score')} | turnover: {liquidity.get('turnover_rate')} | volume ratio: {liquidity.get('volume_ratio')}",
+            f"- Limit-structure score: {limit_structure.get('score')} | to upper limit: {limit_structure.get('distance_to_high_limit_pct')}% | to lower limit: {limit_structure.get('distance_to_low_limit_pct')}%",
+            f"- Quality score: {quality.get('score')} | revenue growth: {quality.get('revenue_growth')} | margin: {quality.get('profit_margin')}",
+            f"- Board profile score: {board_profile.get('score')} | board: {board_profile.get('board')}",
+        ]
+        return "\n".join(lines)
 
     def _calculate_crypto_factor_score(self, crypto_factors: Dict[str, Any], price_data: Dict[str, Any]) -> Dict[str, Any]:
         """基于加密货币交易大数据因子计算可解释评分。"""

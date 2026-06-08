@@ -282,7 +282,13 @@ def _compute_trading_opportunities():
         except Exception as e:
             logger.error("Failed to analyze %s opportunities: %s", label, e, exc_info=True)
 
-    opportunities.sort(key=lambda x: abs(x.get("change_24h", 0)), reverse=True)
+    opportunities.sort(
+        key=lambda x: (
+            abs(float(x.get("opportunity_score", 0) or 0)),
+            abs(float(x.get("change_24h", 0) or 0)),
+        ),
+        reverse=True,
+    )
 
     by_market = {}
     for o in opportunities:
@@ -291,18 +297,32 @@ def _compute_trading_opportunities():
     return opportunities
 
 
+def _shape_trading_opportunities(data: list, include_context: bool) -> list:
+    """Optionally strip heavy context fields from opportunity payloads."""
+    out = []
+    for item in data or []:
+        if not isinstance(item, dict):
+            continue
+        row = dict(item)
+        if not include_context:
+            row.pop("factor_snapshot", None)
+        out.append(row)
+    return out
+
+
 @global_market_bp.route("/opportunities", methods=["GET"])
 @login_required
 def trading_opportunities():
     """Scan for trading opportunities across Crypto, US/CN/HK Stocks, and Forex."""
     try:
         force = request.args.get("force", "").lower() in ("true", "1")
+        include_context = request.args.get("include_context", "").lower() in ("true", "1")
         data = cached_or_compute(
             "trading_opportunities",
             _compute_trading_opportunities,
             force=force,
         )
-        return jsonify({"code": 1, "msg": "success", "data": data or []})
+        return jsonify({"code": 1, "msg": "success", "data": _shape_trading_opportunities(data or [], include_context)})
     except Exception as e:
         logger.error("trading_opportunities failed: %s", e, exc_info=True)
         return jsonify({"code": 0, "msg": str(e), "data": None}), 500

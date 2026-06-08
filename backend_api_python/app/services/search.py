@@ -776,6 +776,13 @@ class SearchService:
     def is_available(self) -> bool:
         """检查是否有可用的搜索引擎"""
         return any(p.is_available for p in self._providers)
+
+    @property
+    def is_duckduckgo_only(self) -> bool:
+        """Whether the service only has the free DuckDuckGo fallback enabled."""
+        if not self._providers:
+            return False
+        return len(self._providers) == 1 and self._providers[0].name == "DuckDuckGo"
     
     def search(self, query: str, num_results: int = None, date_restrict: str = None, days: int = 7) -> List[Dict[str, Any]]:
         """

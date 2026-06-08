@@ -12,6 +12,26 @@ from app.data_providers.forex import fetch_forex_pairs
 logger = get_logger(__name__)
 
 
+def _build_opportunity_context(stock: Dict[str, Any], market: str) -> Dict[str, Any]:
+    """Compact summary payload for frontend cards/lists."""
+    factor_snapshot = stock.get("factor_snapshot") or {}
+    if market != "CNStock" or not factor_snapshot:
+        return {}
+
+    return {
+        "board": factor_snapshot.get("board"),
+        "industry": factor_snapshot.get("industry"),
+        "is_st": factor_snapshot.get("is_st"),
+        "paused": factor_snapshot.get("paused"),
+        "overall_factor_score": factor_snapshot.get("overall_score"),
+        "liquidity_score": (factor_snapshot.get("liquidity") or {}).get("score"),
+        "quality_score": (factor_snapshot.get("quality") or {}).get("score"),
+        "limit_structure_score": (factor_snapshot.get("limit_structure") or {}).get("score"),
+        "distance_to_high_limit_pct": (factor_snapshot.get("limit_structure") or {}).get("distance_to_high_limit_pct"),
+        "distance_to_low_limit_pct": (factor_snapshot.get("limit_structure") or {}).get("distance_to_low_limit_pct"),
+    }
+
+
 # ---------------------------------------------------------------------------
 # Price fetchers for opportunity scanning
 # ---------------------------------------------------------------------------
@@ -90,10 +110,14 @@ def fetch_local_stock_opportunity_prices(market: str, limit: int = 15) -> List[D
     try:
         from app.data.market_symbols_seed import get_hot_symbols
         from app.data_sources import DataSourceFactory
+        from app.market_domains.a_share import AShareOrchestrator
+        from app.services.market_data_collector import get_market_data_collector
         from app.services.symbol_name import resolve_symbol_name
 
         symbols = get_hot_symbols(m, limit=max(int(limit or 15), 1)) or _FALLBACK_SYMBOLS.get(m, [])
         source = DataSourceFactory.get_source(m)
+        a_share_orchestrator = AShareOrchestrator() if m == "CNStock" else None
+        collector = get_market_data_collector() if m == "CNStock" else None
 
         result = []
         for item in symbols[:max(int(limit or 15), 1)]:
@@ -109,13 +133,26 @@ def fetch_local_stock_opportunity_prices(market: str, limit: int = 15) -> List[D
                 if change_pct is None:
                     prev_close = safe_float(ticker.get("previousClose"))
                     change_pct = ((last - prev_close) / prev_close * 100.0) if prev_close > 0 else 0.0
-                result.append({
+                row = {
                     "symbol": symbol,
                     "name": (item.get("name") or resolve_symbol_name(m, symbol) or symbol).strip(),
                     "price": round(last, 4),
                     "change": round(safe_float(change_pct), 2),
                     "market": m,
-                })
+                }
+                if m == "CNStock" and a_share_orchestrator and collector:
+                    market_context = a_share_orchestrator.get_market_context(symbol) or {}
+                    fundamental = a_share_orchestrator.get_fundamental(symbol) or {}
+                    factor_snapshot = collector._build_a_share_factor_snapshot(
+                        symbol=symbol,
+                        price_data={"price": last, "changePercent": round(safe_float(change_pct), 2)},
+                        indicators={"volume_ratio": market_context.get("volume_ratio")},
+                        fundamental=fundamental,
+                        market_context=market_context,
+                    )
+                    if factor_snapshot:
+                        row["factor_snapshot"] = factor_snapshot
+                result.append(row)
             except Exception as e:
                 logger.debug("Failed to fetch %s opportunity price %s: %s", m, item.get("symbol"), e)
         return result
@@ -244,34 +281,88 @@ def analyze_opportunities_local_stocks(opportunities: list, market: str):
 
         signal = strength = reason = None
         impact = "neutral"
+        factor_snapshot = stock.get("factor_snapshot") or {}
+        factor_score = safe_float(factor_snapshot.get("overall_score", 0))
+        opportunity_score = abs(change)
 
-        if change > strong_th:
-            signal, strength = "overbought", "strong"
-            reason = f"{market_cn}日涨幅{change:.1f}%，短期涨幅较大，注意回调风险"; impact = "bearish"
-        elif change > medium_th:
-            signal, strength = "bullish_momentum", "medium"
-            reason = f"{market_cn}日涨幅{change:.1f}%，上涨动能较强"; impact = "bullish"
-        elif change > mild_th:
-            signal, strength = "bullish_momentum", "weak"
-            reason = f"{market_cn}日涨幅{change:.1f}%，温和上涨"; impact = "bullish"
-        elif change < -strong_th:
-            signal, strength = "oversold", "strong"
-            reason = f"{market_cn}日跌幅{abs_change:.1f}%，可能超卖反弹"; impact = "bullish"
-        elif change < -medium_th:
-            signal, strength = "bearish_momentum", "medium"
-            reason = f"{market_cn}日跌幅{abs_change:.1f}%，下跌趋势明显"; impact = "bearish"
-        elif change < -mild_th:
-            signal, strength = "bearish_momentum", "weak"
-            reason = f"{market_cn}日跌幅{abs_change:.1f}%，温和下跌"; impact = "bearish"
-        elif abs_change <= mild_th:
-            signal, strength = "consolidation", "weak"
-            reason = f"{market_cn}{name}窄幅震荡({change:+.1f}%)，等待方向选择"; impact = "neutral"
+        if m == "CNStock" and factor_snapshot:
+            liquidity_score = safe_float((factor_snapshot.get("liquidity") or {}).get("score", 0))
+            limit_score = safe_float((factor_snapshot.get("limit_structure") or {}).get("score", 0))
+            quality_score = safe_float((factor_snapshot.get("quality") or {}).get("score", 0))
+            opportunity_score = round(abs(change) * 3.0 + abs(factor_score) * 0.8, 2)
+
+            if factor_score >= 12 and change >= 0:
+                signal = "bullish_quality"
+                strength = "strong" if factor_score >= 18 or change >= medium_th else "medium"
+                reason = (
+                    f"{market_cn}{name}因子评分{factor_score:.1f}分，流动性{liquidity_score:.1f}、"
+                    f"质量{quality_score:.1f}，且日涨幅{change:.1f}%显示资金承接偏强"
+                )
+                impact = "bullish"
+            elif factor_score >= 8 and change <= -medium_th:
+                signal = "oversold_quality"
+                strength = "strong" if abs_change >= strong_th else "medium"
+                reason = (
+                    f"{market_cn}{name}回调{abs_change:.1f}%但因子评分仍有{factor_score:.1f}分，"
+                    f"质量与流动性尚可，存在修复博弈"
+                )
+                impact = "bullish"
+            elif factor_score <= -10 and change >= medium_th:
+                signal = "overbought_risk"
+                strength = "strong" if factor_score <= -16 or change >= strong_th else "medium"
+                reason = (
+                    f"{market_cn}{name}日涨幅{change:.1f}%但因子评分仅{factor_score:.1f}分，"
+                    f"涨跌停结构{limit_score:.1f}显示追涨风险抬升"
+                )
+                impact = "bearish"
+            elif factor_score <= -8 and change <= -mild_th:
+                signal = "bearish_momentum"
+                strength = "medium"
+                reason = (
+                    f"{market_cn}{name}日跌幅{abs_change:.1f}%且因子评分{factor_score:.1f}分，"
+                    f"结构与流动性偏弱，下行压力仍在"
+                )
+                impact = "bearish"
+            elif abs_change <= mild_th and abs(factor_score) >= 10:
+                signal = "factor_divergence"
+                strength = "medium"
+                reason = (
+                    f"{market_cn}{name}日内波动有限({change:+.1f}%)，但因子评分{factor_score:.1f}分，"
+                    f"资金与结构信号先于价格变化"
+                )
+                impact = "bullish" if factor_score > 0 else "bearish"
+
+        if signal is None:
+            if change > strong_th:
+                signal, strength = "overbought", "strong"
+                reason = f"{market_cn}日涨幅{change:.1f}%，短期涨幅较大，注意回调风险"; impact = "bearish"
+            elif change > medium_th:
+                signal, strength = "bullish_momentum", "medium"
+                reason = f"{market_cn}日涨幅{change:.1f}%，上涨动能较强"; impact = "bullish"
+            elif change > mild_th:
+                signal, strength = "bullish_momentum", "weak"
+                reason = f"{market_cn}日涨幅{change:.1f}%，温和上涨"; impact = "bullish"
+            elif change < -strong_th:
+                signal, strength = "oversold", "strong"
+                reason = f"{market_cn}日跌幅{abs_change:.1f}%，可能超卖反弹"; impact = "bullish"
+            elif change < -medium_th:
+                signal, strength = "bearish_momentum", "medium"
+                reason = f"{market_cn}日跌幅{abs_change:.1f}%，下跌趋势明显"; impact = "bearish"
+            elif change < -mild_th:
+                signal, strength = "bearish_momentum", "weak"
+                reason = f"{market_cn}日跌幅{abs_change:.1f}%，温和下跌"; impact = "bearish"
+            elif abs_change <= mild_th:
+                signal, strength = "consolidation", "weak"
+                reason = f"{market_cn}{name}窄幅震荡({change:+.1f}%)，等待方向选择"; impact = "neutral"
 
         if signal:
             opportunities.append({
                 "symbol": symbol, "name": name, "price": price,
                 "change_24h": change, "signal": signal, "strength": strength,
                 "reason": reason, "impact": impact, "market": m,
+                "opportunity_score": round(opportunity_score, 2),
+                "factor_snapshot": factor_snapshot,
+                "opportunity_context": _build_opportunity_context(stock, m),
                 "timestamp": int(_time.time()),
             })
 
@@ -316,4 +407,3 @@ def analyze_opportunities_forex(opportunities: list):
                 "reason": reason, "impact": impact, "market": "Forex",
                 "timestamp": int(_time.time()),
             })
-

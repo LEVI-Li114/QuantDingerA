@@ -365,6 +365,7 @@ CONFIG_SCHEMA = {
                 'options': [
                     {'value': 'openrouter', 'label': 'OpenRouter (Multi-model gateway)'},
                     {'value': 'openai', 'label': 'OpenAI Direct'},
+                    {'value': 'qwen', 'label': 'Alibaba Qwen (OpenAI-compatible)'},
                     {'value': 'google', 'label': 'Google Gemini'},
                     {'value': 'deepseek', 'label': 'DeepSeek'},
                     {'value': 'grok', 'label': 'xAI Grok'},
@@ -428,6 +429,33 @@ CONFIG_SCHEMA = {
                 'default': 'https://api.openai.com/v1',
                 'description': 'Custom API endpoint (for proxies or Azure)',
                 'group': 'openai'
+            },
+            # Alibaba Qwen
+            {
+                'key': 'QWEN_API_KEY',
+                'label': 'Qwen API Key',
+                'type': 'password',
+                'required': False,
+                'link': 'https://bailian.console.aliyun.com/',
+                'link_text': 'settings.link.getApiKey',
+                'description': 'Alibaba Qwen / DashScope compatible API key',
+                'group': 'qwen'
+            },
+            {
+                'key': 'QWEN_MODEL',
+                'label': 'Qwen Model',
+                'type': 'text',
+                'default': 'qwen-plus',
+                'description': 'Model name: qwen-plus, qwen-turbo, qwen-max, etc.',
+                'group': 'qwen'
+            },
+            {
+                'key': 'QWEN_BASE_URL',
+                'label': 'Qwen Base URL',
+                'type': 'text',
+                'default': 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+                'description': 'OpenAI-compatible API endpoint for Qwen',
+                'group': 'qwen'
             },
             # Google Gemini
             {
@@ -665,8 +693,8 @@ CONFIG_SCHEMA = {
                 'key': 'SHOW_CN_STOCK',
                 'label': 'Show A-Share (CN Stock) in market picker',
                 'type': 'boolean',
-                'default': 'False',
-                'description': 'Whether to expose the A-Share (CNStock) market type in frontend pickers. Strategy/data code stays intact either way.'
+                'default': 'True',
+                'description': 'Whether to expose the A-Share (CNStock) market type in frontend pickers. Enabled by default so the bundled frontend can discover A-shares without a source rebuild.'
             },
             {
                 'key': 'ENABLE_PENDING_ORDER_WORKER',

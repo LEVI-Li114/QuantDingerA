@@ -41,6 +41,15 @@ class MetaAPIKeys(type):
         return val if val else ''
 
     @property
+    def TUSHARE_TOKEN(cls):
+        env_val = os.getenv('TUSHARE_TOKEN', '').strip()
+        if env_val:
+            return env_val
+        from app.utils.config_loader import load_addon_config
+        val = load_addon_config().get('tushare', {}).get('token')
+        return val if val else ''
+
+    @property
     def ADANOS_API_KEY(cls):
         """Adanos Market Sentiment API key (optional)."""
         env_val = os.getenv('ADANOS_API_KEY', '').strip()
@@ -68,6 +77,16 @@ class MetaAPIKeys(type):
             return env_val
         from app.utils.config_loader import load_addon_config
         val = load_addon_config().get('openai', {}).get('api_key')
+        return val if val else ''
+
+    @property
+    def QWEN_API_KEY(cls):
+        """Qwen-compatible API key"""
+        env_val = os.getenv('QWEN_API_KEY', '').strip()
+        if env_val:
+            return env_val
+        from app.utils.config_loader import load_addon_config
+        val = load_addon_config().get('qwen', {}).get('api_key')
         return val if val else ''
     
     @property

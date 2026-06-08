@@ -8,6 +8,8 @@ from app.data.market_symbols_seed import (
     search_symbols as seed_search_symbols,
 )
 from app.services.kline import KlineService
+from app.services.market_data_collector import get_market_data_collector
+from app.utils.cache import CacheManager
 from app.utils.agent_auth import (
     SCOPE_R, agent_required, instrument_allowed, market_allowed,
 )
@@ -19,12 +21,13 @@ from ._helpers import clip_int, envelope, error
 
 logger = get_logger(__name__)
 _kline_service = KlineService()
+_cache = CacheManager()
 
 
 _MARKETS = [
     {"value": "USStock",  "label": "US Stocks"},
-    # Hidden by default (same reason as /api/market/types): prebuilt frontend in this repo.
-    # Set SHOW_CN_STOCK=true to expose via the Agent API too.
+    # Exposed by default through the dynamic market catalog. Operators can still
+    # disable it with SHOW_CN_STOCK=false.
     {"value": "CNStock",  "label": "China A-shares"},
     {"value": "HKStock",  "label": "HK Stocks"},
     {"value": "Crypto",   "label": "Crypto"},
@@ -32,6 +35,67 @@ _MARKETS = [
     {"value": "Futures",  "label": "Futures"},
     {"value": "MOEX",     "label": "MOEX"},
 ]
+
+
+def _is_truthy(value: str) -> bool:
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _a_share_factor_cache_ttl() -> int:
+    try:
+        ttl = int(os.getenv("A_SHARE_FACTOR_CACHE_TTL", "45"))
+        return ttl if ttl > 0 else 45
+    except Exception:
+        return 45
+
+
+def _parse_symbol_list(raw: str, limit: int = 50) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for part in (raw or "").split(","):
+        symbol = part.strip()
+        if not symbol:
+            continue
+        normalized = symbol.upper()
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        out.append(symbol)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _cn_factor_cache_key(symbol: str) -> str:
+    return f"a_share:factor_payload:{symbol.upper()}"
+
+
+def _build_cn_factor_payload(symbol: str, force_refresh: bool = False) -> dict:
+    cache_key = _cn_factor_cache_key(symbol)
+    if not force_refresh:
+        cached = _cache.get(cache_key)
+        if isinstance(cached, dict) and cached:
+            return cached
+
+    collector = get_market_data_collector()
+    price_data = _kline_service.get_realtime_price("CNStock", symbol) or {}
+    fundamental = collector._get_fundamental("CNStock", symbol) or {}
+    market_context = collector._get_a_share_market_context(symbol) or {}
+    factor_snapshot = collector._build_a_share_factor_snapshot(
+        symbol=symbol,
+        price_data=price_data,
+        indicators={},
+        fundamental=fundamental,
+        market_context=market_context,
+    ) or {}
+    payload = {
+        "market": "CNStock",
+        "symbol": symbol,
+        "market_context": market_context,
+        "factor_snapshot": factor_snapshot,
+    }
+    _cache.set(cache_key, payload, _a_share_factor_cache_ttl())
+    return payload
 
 
 @agent_v1_bp.route("/markets", methods=["GET"])
@@ -42,7 +106,7 @@ def list_markets():
     The base catalog is platform-wide; the response is filtered by the token's
     `markets` allowlist so agents can self-discover their effective surface.
     """
-    show_cn_stock = str(os.getenv("SHOW_CN_STOCK", "false")).strip().lower() in ("1", "true", "yes", "on")
+    show_cn_stock = str(os.getenv("SHOW_CN_STOCK", "true")).strip().lower() in ("1", "true", "yes", "on")
     visible = [m for m in _MARKETS if market_allowed(m["value"])]
     if not show_cn_stock:
         visible = [m for m in visible if m.get("value") != "CNStock"]
@@ -153,3 +217,53 @@ def price():
     except Exception as exc:
         logger.error(f"agent_v1/price failed: {exc}", exc_info=True)
         return error(500, "price fetch failed", details=str(exc), retriable=True, http=502)
+
+
+@agent_v1_bp.route("/markets/cn/factors", methods=["GET"])
+@agent_required(SCOPE_R)
+def cn_factors():
+    """Lightweight A-share factor snapshot for a single symbol."""
+    symbol = (request.args.get("symbol") or "").strip()
+    force_refresh = _is_truthy(request.args.get("force"))
+    if not symbol:
+        return error(400, "symbol is required")
+    if not market_allowed("CNStock"):
+        return error(403, "Market not allowed: CNStock", http=403)
+    if not instrument_allowed(symbol):
+        return error(403, f"Instrument not allowed: {symbol}", http=403)
+
+    try:
+        payload = _build_cn_factor_payload(symbol, force_refresh=force_refresh)
+    except Exception as exc:
+        logger.error(f"agent_v1/markets/cn/factors failed: {exc}", exc_info=True)
+        return error(500, "factor snapshot fetch failed", details=str(exc), retriable=True, http=502)
+
+    return envelope(payload)
+
+
+@agent_v1_bp.route("/markets/cn/factors/batch", methods=["GET"])
+@agent_required(SCOPE_R)
+def cn_factors_batch():
+    """Lightweight A-share factor snapshots for multiple symbols."""
+    symbols = _parse_symbol_list(request.args.get("symbols") or "")
+    force_refresh = _is_truthy(request.args.get("force"))
+    if not symbols:
+        return error(400, "symbols is required")
+    if not market_allowed("CNStock"):
+        return error(403, "Market not allowed: CNStock", http=403)
+
+    blocked = [symbol for symbol in symbols if not instrument_allowed(symbol)]
+    if blocked:
+        return error(403, f"Instrument not allowed: {blocked[0]}", details={"blocked": blocked}, http=403)
+
+    try:
+        items = [_build_cn_factor_payload(symbol, force_refresh=force_refresh) for symbol in symbols]
+    except Exception as exc:
+        logger.error(f"agent_v1/markets/cn/factors/batch failed: {exc}", exc_info=True)
+        return error(500, "factor snapshot fetch failed", details=str(exc), retriable=True, http=502)
+
+    return envelope({
+        "market": "CNStock",
+        "count": len(items),
+        "items": items,
+    })

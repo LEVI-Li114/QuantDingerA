@@ -20,6 +20,7 @@ class LLMProvider(Enum):
     """Supported LLM providers"""
     OPENROUTER = "openrouter"
     OPENAI = "openai"
+    QWEN = "qwen"
     GOOGLE = "google"
     DEEPSEEK = "deepseek"
     GROK = "grok"
@@ -38,6 +39,11 @@ PROVIDER_CONFIGS = {
         "base_url": "https://api.openai.com/v1",
         "default_model": "gpt-4o",
         "fallback_model": "gpt-4o-mini",
+    },
+    LLMProvider.QWEN: {
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "default_model": "qwen-plus",
+        "fallback_model": "qwen-turbo",
     },
     LLMProvider.GOOGLE: {
         "base_url": "https://generativelanguage.googleapis.com/v1beta",
@@ -75,7 +81,7 @@ class LLMService:
         Initialize LLM service.
 
         Args:
-            provider: Override the default provider (openrouter, openai, google, deepseek, grok, custom, minimax)
+            provider: Override the default provider (openrouter, openai, qwen, google, deepseek, grok, custom, minimax)
         """
         self._provider_override = provider
 
@@ -102,8 +108,9 @@ class LLMService:
                 pass
         
         # Auto-detect: find any provider with a configured API key
-        # Priority: DeepSeek > Grok > MiniMax > OpenAI > Google > OpenRouter
+        # Priority: Qwen > DeepSeek > Grok > MiniMax > OpenAI > Google > OpenRouter
         priority_order = [
+            LLMProvider.QWEN,
             LLMProvider.DEEPSEEK,
             LLMProvider.GROK,
             LLMProvider.MINIMAX,
@@ -127,6 +134,7 @@ class LLMService:
         key_map = {
             LLMProvider.OPENROUTER: APIKeys.OPENROUTER_API_KEY,
             LLMProvider.OPENAI: APIKeys.OPENAI_API_KEY,
+            LLMProvider.QWEN: APIKeys.QWEN_API_KEY,
             LLMProvider.GOOGLE: APIKeys.GOOGLE_API_KEY,
             LLMProvider.DEEPSEEK: APIKeys.DEEPSEEK_API_KEY,
             LLMProvider.GROK: APIKeys.GROK_API_KEY,
@@ -321,6 +329,7 @@ class LLMService:
             # Map OpenRouter prefixes to providers
             prefix_to_provider = {
                 'openai': LLMProvider.OPENAI,
+                'qwen': LLMProvider.QWEN,
                 'google': LLMProvider.GOOGLE,
                 'deepseek': LLMProvider.DEEPSEEK,
                 'x-ai': LLMProvider.GROK,
@@ -353,6 +362,7 @@ class LLMService:
         
         prefix_to_provider = {
             'openai': LLMProvider.OPENAI,
+            'qwen': LLMProvider.QWEN,
             'google': LLMProvider.GOOGLE,
             'deepseek': LLMProvider.DEEPSEEK,
             'x-ai': LLMProvider.GROK,
@@ -384,7 +394,7 @@ class LLMService:
             Generated text content
         
         Model Resolution Priority:
-            1. If model is specified and matches a direct provider (openai/, google/, deepseek/, x-ai/),
+            1. If model is specified and matches a direct provider (openai/, qwen/, google/, deepseek/, x-ai/),
                use that provider directly if its API key is configured
             2. Otherwise, use the configured LLM_PROVIDER with normalized model name
             3. Fall back to provider's default model if model name is incompatible
@@ -426,7 +436,7 @@ class LLMService:
                 )
             # If no API key for current provider, try to find any available provider
             if try_alternative_providers:
-                for alt_provider in [LLMProvider.DEEPSEEK, LLMProvider.GROK, LLMProvider.MINIMAX, LLMProvider.OPENAI, LLMProvider.GOOGLE, LLMProvider.OPENROUTER]:
+                for alt_provider in [LLMProvider.QWEN, LLMProvider.DEEPSEEK, LLMProvider.GROK, LLMProvider.MINIMAX, LLMProvider.OPENAI, LLMProvider.GOOGLE, LLMProvider.OPENROUTER]:
                     if alt_provider != p and self.get_api_key(alt_provider):
                         logger.warning(f"No API key for {p.value}, switching to {alt_provider.value}")
                         p = alt_provider
@@ -528,9 +538,10 @@ class LLMService:
         """
         Try alternative providers when current provider fails.
 
-        Priority: DeepSeek > Grok > MiniMax > OpenAI > Google > OpenRouter
+        Priority: Qwen > DeepSeek > Grok > MiniMax > OpenAI > Google > OpenRouter
         """
         priority_order = [
+            LLMProvider.QWEN,
             LLMProvider.DEEPSEEK,
             LLMProvider.GROK,
             LLMProvider.MINIMAX,

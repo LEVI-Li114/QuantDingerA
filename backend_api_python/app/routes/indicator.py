@@ -939,9 +939,10 @@ Return **only** valid Python source: **no** markdown fences, **no** ` ``` `, **n
 
     def _template_code() -> str:
         # Fallback template that follows the project expectations.
+        description = (prompt or "").replace("\n", " ")[:200]
         header = (
             f"my_indicator_name = \"Custom Indicator\"\n"
-            f"my_indicator_description = \"{(prompt or '').replace('\n', ' ')[:200]}\"\n\n"
+            f"my_indicator_description = \"{description}\"\n\n"
         )
         body = (
             "# ===== Strategy defaults (single source of truth) =====\n"

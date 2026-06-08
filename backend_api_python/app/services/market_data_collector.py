@@ -107,6 +107,8 @@ class MarketDataCollector:
             "fundamental": {},
             "company": {},
             "crypto_factors": {},
+            "market_context": {},
+            "factor_snapshot": {},
             # 宏观
             "macro": {},
             # 情绪
@@ -155,6 +157,28 @@ class MarketDataCollector:
         if data.get("kline"):
             data["indicators"] = self._calculate_indicators(data["kline"])
             data["_meta"]["success_items"].append("indicators")
+
+        if market == 'CNStock':
+            try:
+                data["market_context"] = self._get_a_share_market_context(symbol)
+                if data["market_context"]:
+                    data["_meta"]["success_items"].append("market_context")
+            except Exception as e:
+                logger.warning(f"A-share market context fetch failed for {symbol}: {e}")
+                data["_meta"]["failed_items"].append("market_context")
+            try:
+                data["factor_snapshot"] = self._build_a_share_factor_snapshot(
+                    symbol=symbol,
+                    price_data=data.get("price") or {},
+                    indicators=data.get("indicators") or {},
+                    fundamental=data.get("fundamental") or {},
+                    market_context=data.get("market_context") or {},
+                )
+                if data["factor_snapshot"]:
+                    data["_meta"]["success_items"].append("factor_snapshot")
+            except Exception as e:
+                logger.warning(f"A-share factor snapshot build failed for {symbol}: {e}")
+                data["_meta"]["failed_items"].append("factor_snapshot")
 
         # === 阶段1.5: Crypto 交易大数据因子 ===
         if market == 'Crypto':
@@ -1710,6 +1734,148 @@ class MarketDataCollector:
             return row
         except Exception:
             return None
+
+    def _get_a_share_market_context(self, symbol: str) -> Dict[str, Any]:
+        """Lightweight A-share market structure hints for downstream analysis."""
+        from app.market_domains.a_share import AShareOrchestrator
+
+        ctx = AShareOrchestrator().get_market_context(symbol) or {}
+        if not ctx:
+            return {}
+        return {
+            "symbol": ctx.get("symbol", symbol),
+            "exchange": ctx.get("exchange", ""),
+            "board": ctx.get("board", ""),
+            "name": ctx.get("name", ""),
+            "industry": ctx.get("industry") or ctx.get("sector") or "",
+            "amount": ctx.get("amount"),
+            "turnover_rate": ctx.get("turnover_rate"),
+            "turnover_rate_f": ctx.get("turnover_rate_f"),
+            "volume_ratio": ctx.get("volume_ratio"),
+            "circ_mv": ctx.get("circ_mv"),
+            "market_cap": ctx.get("market_cap"),
+            "pe_ratio": ctx.get("pe_ratio"),
+            "pb_ratio": ctx.get("pb_ratio"),
+            "high_limit": ctx.get("high_limit"),
+            "low_limit": ctx.get("low_limit"),
+            "paused": ctx.get("paused"),
+            "is_st": ctx.get("is_st"),
+            "trading_rules": ctx.get("trading_rules", {}),
+        }
+
+    def _build_a_share_factor_snapshot(
+        self,
+        symbol: str,
+        price_data: Dict[str, Any],
+        indicators: Dict[str, Any],
+        fundamental: Dict[str, Any],
+        market_context: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Build a lightweight A-share factor snapshot for analysis and future scanners."""
+        if not market_context and not indicators and not fundamental:
+            return {}
+
+        def _f(v, default=None):
+            try:
+                if v is None or v == "":
+                    return default
+                out = float(v)
+                if out != out:
+                    return default
+                return out
+            except Exception:
+                return default
+
+        current_price = _f((price_data or {}).get("price"), 0.0) or 0.0
+        turnover = _f((market_context or {}).get("turnover_rate"))
+        turnover_f = _f((market_context or {}).get("turnover_rate_f"))
+        volume_ratio = _f((market_context or {}).get("volume_ratio"), _f((indicators or {}).get("volume_ratio")))
+        amount = _f((market_context or {}).get("amount"))
+        market_cap = _f((market_context or {}).get("market_cap"))
+        circ_mv = _f((market_context or {}).get("circ_mv"))
+        pe_ratio = _f((market_context or {}).get("pe_ratio"), _f((fundamental or {}).get("pe_ratio")))
+        pb_ratio = _f((market_context or {}).get("pb_ratio"), _f((fundamental or {}).get("pb_ratio")))
+        revenue_growth = _f((fundamental or {}).get("revenue_growth"))
+        profit_margin = _f((fundamental or {}).get("profit_margin"))
+        high_limit = _f((market_context or {}).get("high_limit"))
+        low_limit = _f((market_context or {}).get("low_limit"))
+
+        dist_up = None
+        dist_down = None
+        if current_price > 0 and high_limit:
+            dist_up = round((high_limit - current_price) / current_price * 100, 2)
+        if current_price > 0 and low_limit:
+            dist_down = round((current_price - low_limit) / current_price * 100, 2)
+
+        liquidity_score = 0.0
+        if turnover is not None:
+            liquidity_score += 8 if turnover >= 10 else 4 if turnover >= 4 else -4 if turnover < 1 else 0
+        if turnover_f is not None:
+            liquidity_score += 4 if turnover_f >= 12 else -2 if turnover_f < 1 else 0
+        if volume_ratio is not None:
+            liquidity_score += 5 if volume_ratio >= 1.8 else -3 if volume_ratio <= 0.6 else 0
+
+        limit_score = 0.0
+        if dist_up is not None:
+            limit_score += -8 if dist_up <= 0.8 else -3 if dist_up <= 1.5 else 0
+        if dist_down is not None:
+            limit_score += 6 if dist_down <= 0.8 else 2 if dist_down <= 1.5 else 0
+
+        quality_score = 0.0
+        if revenue_growth is not None:
+            quality_score += 8 if revenue_growth >= 15 else 4 if revenue_growth >= 5 else -6 if revenue_growth < 0 else 0
+        if profit_margin is not None:
+            quality_score += 6 if profit_margin >= 15 else 3 if profit_margin >= 8 else -5 if profit_margin < 0 else 0
+        if pe_ratio is not None:
+            quality_score += 3 if 0 < pe_ratio <= 25 else -4 if pe_ratio > 45 else 0
+        if pb_ratio is not None:
+            quality_score += 2 if 0 < pb_ratio <= 4 else -3 if pb_ratio > 8 else 0
+
+        board = str((market_context or {}).get("board") or "")
+        board_bias = 0.0
+        if board == "MainBoard":
+            board_bias = 2.0
+        elif board == "ChiNext":
+            board_bias = -2.0
+        elif board == "STAR":
+            board_bias = -3.0
+
+        snapshot = {
+            "symbol": symbol,
+            "board": board,
+            "industry": (market_context or {}).get("industry", ""),
+            "is_st": bool((market_context or {}).get("is_st")),
+            "paused": bool((market_context or {}).get("paused")),
+            "liquidity": {
+                "turnover_rate": turnover,
+                "turnover_rate_f": turnover_f,
+                "volume_ratio": volume_ratio,
+                "amount": amount,
+                "circ_mv": circ_mv,
+                "score": round(liquidity_score, 2),
+            },
+            "limit_structure": {
+                "high_limit": high_limit,
+                "low_limit": low_limit,
+                "distance_to_high_limit_pct": dist_up,
+                "distance_to_low_limit_pct": dist_down,
+                "score": round(limit_score, 2),
+            },
+            "quality": {
+                "market_cap": market_cap,
+                "pe_ratio": pe_ratio,
+                "pb_ratio": pb_ratio,
+                "revenue_growth": revenue_growth,
+                "profit_margin": profit_margin,
+                "score": round(quality_score, 2),
+            },
+            "board_profile": {
+                "board": board,
+                "score": round(board_bias, 2),
+            },
+            "overall_score": round(liquidity_score + limit_score + quality_score + board_bias, 2),
+        }
+        return snapshot
     
     # ==================== 宏观数据 (复用全球金融板块) ====================
     
@@ -1964,6 +2130,9 @@ class MarketDataCollector:
             
             if not search_service.is_available:
                 return news_list
+            if market == "CNStock" and search_service.is_duckduckgo_only:
+                logger.info("Skip CNStock search-news fallback because only DuckDuckGo is available")
+                return news_list
             
             # 构建搜索名称
             search_name = company_name or symbol
@@ -2007,6 +2176,9 @@ class MarketDataCollector:
             search_service = get_search_service()
             
             if not search_service.is_available:
+                return news_list
+            if search_service.is_duckduckgo_only:
+                logger.info("Skip global major event search because only DuckDuckGo is available")
                 return news_list
             
             # 搜索全球重大事件（最近24小时）

@@ -74,6 +74,11 @@ def load_addon_config() -> Dict[str, Any]:
         ('OPENAI_API_KEY', 'openai.api_key', 'string'),
         ('OPENAI_BASE_URL', 'openai.base_url', 'string'),
         ('OPENAI_MODEL', 'openai.model', 'string'),
+
+        # Qwen (OpenAI-compatible)
+        ('QWEN_API_KEY', 'qwen.api_key', 'string'),
+        ('QWEN_BASE_URL', 'qwen.base_url', 'string'),
+        ('QWEN_MODEL', 'qwen.model', 'string'),
         
         # Google Gemini
         ('GOOGLE_API_KEY', 'google.api_key', 'string'),
@@ -247,4 +252,3 @@ def clear_config_cache():
     global _config_cache
     _config_cache = None
     logger.debug("Addon config cache cleared")
-
